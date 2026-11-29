@@ -23,10 +23,13 @@ from flask import request, jsonify
 @app.before_request
 def production_readonly_guard():
     if (
-        request.method == "POST"
-        and request.path not in (
-            "/admin/api/login",
-            "/admin/api/logout"
+        request.method not in ("GET", "HEAD", "OPTIONS")
+        and not (
+            request.method == "POST"
+            and request.path in (
+                "/admin/api/login",
+                "/admin/api/logout"
+            )
         )
     ):
         return jsonify({

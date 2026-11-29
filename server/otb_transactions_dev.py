@@ -11,10 +11,9 @@ from pathlib import Path
 import otb_registry_dev as otb_registry
 import otb_consistency_dev
 
-BASE = (
-    Path(__file__).resolve().parent
-    / "pending-test/registration"
-).resolve()
+# Use the existing production enrollment registry.
+# This must match the enrollment service's registration directory.
+BASE = Path("/home/def/otb-node-directory/private")
 
 FILES = {
     "tokens": "tokens.json",
@@ -216,7 +215,7 @@ def enroll_provisional(chain, collector, enode):
         recover_locked()
 
         config = json.loads(
-            (BASE / "chains.json").read_text()
+            (enrollment.CONFIG).read_text()
         )
         tokens = json.loads(
             (BASE / "tokens.json").read_text()
@@ -260,7 +259,7 @@ def approve_collector(chain, collector):
         recover_locked()
 
         config = json.loads(
-            (BASE / "chains.json").read_text()
+            (enrollment.CONFIG).read_text()
         )
         tokens = json.loads(
             (BASE / "tokens.json").read_text()
@@ -340,7 +339,7 @@ def set_collector_enabled(chain, collector, enabled):
         recover_locked()
 
         config = json.loads(
-            (BASE / "chains.json").read_text()
+            (enrollment.CONFIG).read_text()
         )
         tokens = json.loads(
             (BASE / "tokens.json").read_text()
@@ -411,7 +410,7 @@ def _admin_remove_collector(chain, collector, action):
         recover_locked()
 
         config = json.loads(
-            (BASE / "chains.json").read_text()
+            (enrollment.CONFIG).read_text()
         )
         tokens = json.loads(
             (BASE / "tokens.json").read_text()
@@ -506,3 +505,82 @@ if __name__ == "__main__":
     print("OTB transaction module — development")
     print("Test directory:", BASE)
     print("No transactions executed.")
+
+
+def create_chain(chain, name, network, network_id):
+    """Register a blockchain using the shared enrollment transaction."""
+
+    import re
+
+    if (
+        not isinstance(chain, str)
+        or not re.fullmatch(r"[a-z][a-z0-9_-]{1,31}", chain)
+    ):
+        raise ValueError("Invalid blockchain identifier")
+
+    if (
+        not isinstance(name, str)
+        or not 1 <= len(name) <= 80
+        or name != name.strip()
+    ):
+        raise ValueError("Invalid blockchain name")
+
+    if (
+        not isinstance(network, str)
+        or not re.fullmatch(r"[A-Z][A-Z0-9_-]{1,31}", network)
+    ):
+        raise ValueError("Invalid network label")
+
+    if (
+        not isinstance(network_id, str)
+        or not re.fullmatch(r"[0-9]{1,12}", network_id)
+        or int(network_id) < 1
+    ):
+        raise ValueError("Invalid network ID")
+
+    with LOCK.open("r") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+
+        recover_locked()
+
+        config = json.loads(enrollment.CONFIG.read_text())
+        tokens = json.loads((BASE / "tokens.json").read_text())
+        registry = otb_registry.load_registry(
+            BASE / "collector-status.json"
+        )
+
+        if chain in config["chains"]:
+            raise ValueError("Blockchain already registered")
+
+        if (
+            chain in tokens
+            or chain in registry["collectors"]
+        ):
+            raise ValueError("Existing blockchain registration data")
+
+        config["chains"][chain] = {
+            "name": name,
+            "network": network,
+            "network_id": network_id,
+            "enabled": True,
+            "collectors": []
+        }
+
+        tokens[chain] = {}
+        registry["collectors"][chain] = {}
+
+        staged = {
+            "tokens": tokens,
+            "registry": registry,
+            "config": config
+        }
+
+        commit_locked(staged)
+
+        return {
+            "chain": chain,
+            "name": name,
+            "network": network,
+            "network_id": network_id,
+            "enabled": True
+        }

@@ -47,6 +47,10 @@ Processes collected observations and generates the public network feeds.
 
 Nodes observed independently by multiple collectors are deduplicated.
 
+The production publishing cycle also updates verified Network Tips,
+generates pending-only observations, updates the pending blockchain
+configuration, and synchronizes network reference heights.
+
 ### Collector Enrollment
 
 Manages collector registrations and credentials.
@@ -108,18 +112,49 @@ The project uses:
 - HTML, CSS, and JavaScript
 - JSON observation feeds
 
-## Project Status
+## Project Status — v3.0.0
 
-The public ETHO and Etica directories are operational.
+The Public and Pending Explorers are deployed on the production
+website with a unified interface and blockchain navigation.
 
-The administrator can authenticate and display production collector
-registrations. Production-changing administrator operations remain
-disabled while integration and testing are completed.
+### Operational Features
 
-The pending explorer and unified application presentation are still
-being integrated.
+- Public ETHO and Etica node discovery
+- Distributed collector observation aggregation
+- Separate pending and approved collector feeds
+- Automated publication through systemd
+- Verified blockchain Network Tips
+- Shared reference heights across Public and Pending Explorers
+- Automatic pending collector list generation
+- Public access without administrator authentication
 
-The planned unified release is **v2.5.0**.
+### Network Tip Verification
+
+Each supported blockchain has configured JSON-RPC endpoints.
+
+The Network Tip resolver verifies blockchain reference heights
+using RPC block information and hash agreement.
+
+Verified reference heights are published into the approved feeds
+and shared with the corresponding pending feeds.
+
+Pending collectors are compared against the same blockchain
+reference height used by the Public Explorer.
+
+A missing or unverified height must not be presented as a
+verified blockchain reference.
+
+### Administrator Integration
+
+The administrator can authenticate and display production
+collector registrations.
+
+Production-changing administrator operations remain disabled
+while their integration and testing are completed.
+
+The Public and Pending interfaces display v3.0.0. This does
+not imply that the entire authenticated administration
+system has completed its production release verification.
 
 ### Source Recovery Notice
 

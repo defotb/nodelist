@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Collector App | OutsideTheBox</title>
+<link rel="icon" href="/favicon.ico">
+<link rel="apple-touch-icon" href="/favicon.png">
+<style>
+:root {
+  color-scheme:dark;
+  --bg:#10151c;
+  --panel:#1a222d;
+  --line:#303c4b;
+  --text:#e5edf5;
+  --muted:#98a8b8;
+  --accent:#42a5d8;
+  --code:#111922;
+}
+:root.light {
+  color-scheme:light;
+  --bg:#f3f6fa;
+  --panel:#fff;
+  --line:#cbd5e1;
+  --text:#202c39;
+  --muted:#5b7187;
+  --accent:#176f9d;
+  --code:#e9eef5;
+}
+* {box-sizing:border-box}
+html {scroll-behavior:smooth}
+body {
+  margin:0;
+  background:var(--bg);
+  color:var(--text);
+  font:14px/1.7 Arial,sans-serif;
+}
+a {color:var(--accent)}
+header {
+  background:var(--panel);
+  border-bottom:1px solid var(--line);
+  padding:16px 20px;
+  display:flex;
+  align-items:center;
+  flex-wrap:wrap;
+  gap:18px;
+}
+.otb-brand {
+  display:flex;
+  align-items:center;
+  gap:12px;
+  flex:1;
+  min-width:260px;
+}
+.otb-logo {
+  width:52px;
+  height:52px;
+  object-fit:contain;
+  background:white;
+  border-radius:10px;
+  padding:5px;
+}
+h1 {margin:0;font-size:21px;line-height:1.3}
+.version {
+  font-size:11px;
+  font-weight:normal;
+  color:var(--muted);
+  margin-left:7px;
+}
+.otb-heading {color:var(--muted);font-size:14px}
+.otb-links {display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.otb-link,#themeToggle {
+  display:inline-flex;
+  flex-direction:column;
+  align-items:center;
+  justify-content:center;
+  text-align:center;
+  min-height:44px;
+  padding:7px 15px;
+  border:1px solid #38526c;
+  background:#223246;
+  border-radius:6px;
+  color:#f0f6ff;
+  font:12px Arial,sans-serif;
+  text-decoration:none;
+  cursor:pointer;
+}
+.otb-link:hover,#themeToggle:hover {border-color:var(--accent)}
+.otb-link strong {font-size:12px}
+.otb-link small {font-size:10px;color:#b3c7da;margin-top:3px}
+#themeToggle {font-size:12px;white-space:nowrap}
+.light .otb-link,.light #themeToggle {
+  color:var(--text);
+  background:var(--panel);
+  border-color:var(--line);
+}
+.light .otb-link small {color:var(--muted)}
+.subtitle {
+  flex-basis:100%;
+  font-size:12px;
+  color:var(--muted);
+}
+.layout {
+  display:grid;
+  grid-template-columns:225px minmax(0,1fr);
+  gap:28px;
+  max-width:1250px;
+  margin:25px auto;
+  padding:0 20px;
+}
+.sidebar {
+  align-self:start;
+  position:sticky;
+  top:20px;
+  border:1px solid var(--line);
+  border-radius:8px;
+  background:var(--panel);
+  padding:16px;
+}
+.sidebar strong {display:block;margin-bottom:10px}
+.sidebar a {
+  display:block;
+  padding:7px 10px;
+  color:var(--muted);
+  text-decoration:none;
+  border-radius:5px;
+}
+.sidebar a:hover {
+  color:var(--text);
+  background:var(--code);
+}
+.content {min-width:0}
+.doc {
+  border:1px solid var(--line);
+  background:var(--panel);
+  border-radius:8px;
+  padding:28px;
+}
+.doc h2 {
+  margin:34px 0 15px;
+  font-size:22px;
+  border-bottom:1px solid var(--line);
+  padding-bottom:9px;
+}
+.doc h2:first-child {margin-top:0}
+.doc h3 {font-size:16px;margin:20px 0 8px}
+.doc p {margin:12px 0}
+.doc ul,.doc ol {padding-left:26px}
+.doc li {margin:7px 0}
+.doc section {scroll-margin-top:20px}
+.lead {font-size:16px;color:var(--muted)}
+.tags {display:flex;flex-wrap:wrap;gap:8px;margin:20px 0}
+.tag {
+  border:1px solid var(--line);
+  border-radius:20px;
+  padding:3px 12px;
+  font-size:12px;
+  background:var(--code);
+}
+.buttons {display:flex;flex-wrap:wrap;gap:10px;margin:24px 0}
+.button {
+  display:inline-block;
+  padding:10px 17px;
+  border:1px solid var(--accent);
+  border-radius:6px;
+  background:#235678;
+  color:#fff;
+  font-weight:bold;
+  text-decoration:none;
+}
+.button.secondary {
+  background:var(--code);
+  color:var(--text);
+  border-color:var(--line);
+}
+.button:hover {filter:brightness(1.15)}
+pre {
+  border:1px solid var(--line);
+  border-radius:6px;
+  background:var(--code);
+  padding:15px;
+  overflow-x:auto;
+  font:13px/1.7 Consolas,monospace;
+}
+code {font-family:Consolas,monospace}
+p code,li code,td code {
+  background:var(--code);
+  padding:2px 5px;
+  border-radius:3px;
+}
+.tablewrap {overflow-x:auto}
+table {width:100%;border-collapse:collapse}
+th,td {text-align:left;border:1px solid var(--line);padding:10px}
+th {background:var(--code)}
+.note {
+  border-left:3px solid var(--accent);
+  padding:12px 16px;
+  background:var(--code);
+  border-radius:4px;
+  margin:20px 0;
+}
+footer {
+  color:var(--muted);
+  font-size:12px;
+  border-top:1px solid var(--line);
+  margin-top:35px;
+  padding-top:18px;
+}
+@media(max-width:800px) {
+  .layout {display:block}
+  .sidebar {position:static;margin-bottom:20px}
+  .sidebar a {display:inline-block}
+  .doc {padding:19px}
+  .otb-brand {flex-basis:100%}
+  header {gap:12px}
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="otb-brand">
+    <img src="/otb-logo-400x400.png"
+         alt="OutsideTheBox logo" class="otb-logo">
+    <div>
+      <h1>OutsideTheBox <span class="version">v3.0.0</span></h1>
+      <div class="otb-heading">Multichain Node Directory</div>
+    </div>
+  </div>
+  <nav class="otb-links" aria-label="Main navigation">
+    <a class="otb-link" href="/">
+      <strong>Public Explorer</strong>
+      <small>View blockchain nodes</small>
+    </a>
+    <a class="otb-link" href="/pending/pending-preview.html">
+      <strong>Pending Explorer</strong>
+      <small>Pending observations</small>
+    </a>
+    <a class="otb-link"
+       href="https://github.com/defotb/collector-app/releases"
+       target="_blank" rel="noopener noreferrer">
+      <strong>GitHub Releases</strong>
+      <small>Collector App</small>
+    </a>
+    <button id="themeToggle" type="button"
+            aria-label="Switch to light mode">☀ Light mode</button>
+  </nav>
+  <div class="subtitle">
+    Read-only blockchain peer discovery and network monitoring
+  </div>
+</header>
+
+<div class="layout">
+<aside class="sidebar">
+  <strong>Collector Documentation</strong>
+  <a href="#overview">Overview</a>
+  <a href="#networks">Supported Blockchains</a>
+  <a href="#requirements">Requirements</a>
+  <a href="#install">Installation</a>
+  <a href="#operation">How It Works</a>
+  <a href="#privacy">Privacy &amp; Security</a>
+  <a href="#management">Management</a>
+  <a href="#participation">Community Participation</a>
+</aside>
+
+<main class="content">
+<article class="doc">
+<section id="overview">
+  <h2>OutsideTheBox Collector App</h2>
+  <p class="lead">
+    A community-driven, multichain blockchain node discovery
+    and network monitoring application.
+  </p>
+  <div class="tags">
+    <span class="tag">v2.1.0</span>
+    <span class="tag">Multichain</span>
+    <span class="tag">Linux</span>
+    <span class="tag">Read-only</span>
+    <span class="tag">Community Network</span>
+  </div>
+  <p>
+    The OutsideTheBox Collector App connects to an existing
+    Geth-based blockchain node, collects peer and node
+    observations, and submits them to the OutsideTheBox
+    Multichain Node Directory.
+  </p>
+  <p>
+    Independent collectors help build a broader view of
+    blockchain network connectivity, node availability,
+    and synchronization status.
+  </p>
+  <div class="buttons">
+    <a class="button" href="/downloads/otb-install.py"
+       download="otb-install.py">↓ Download Collector Installer</a>
+    <a class="button secondary" href="/">View Node Directory</a>
+  </div>
+</section>
+
+<section id="networks">
+  <h2>Supported Blockchains</h2>
+  <div class="tablewrap">
+  <table>
+    <thead><tr><th>Blockchain</th><th>Identifier</th><th>Network ID</th></tr></thead>
+    <tbody>
+      <tr><td>Altcoinchain</td><td><code>alt</code></td><td>2330</td></tr>
+      <tr><td>BNB Smart Chain</td><td><code>bsc</code></td><td>56</td></tr>
+      <tr><td>ETHO Protocol</td><td><code>etho</code></td><td>1313114</td></tr>
+      <tr><td>Etica</td><td><code>etica</code></td><td>61803</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>
+    The universal installer discovers supported Geth services
+    and validates blockchain network IDs before installation.
+  </p>
+</section>
+
+<section id="requirements">
+  <h2>Requirements</h2>
+  <ul>
+    <li>A running supported Geth-based blockchain node.</li>
+    <li>Linux with Python 3 and systemd.</li>
+    <li>Access to the node's local Geth IPC socket.</li>
+    <li>Administrator privileges for installation.</li>
+    <li>Outbound HTTPS access to the Node Directory receiver.</li>
+  </ul>
+  <div class="note">
+    <strong>No public JSON-RPC exposure required.</strong>
+    The Collector App communicates with Geth using the
+    local IPC socket.
+  </div>
+</section>
+
+<section id="install">
+  <h2>Quick Installation</h2>
+  <h3>1. Download the installer</h3>
+  <pre><code>wget https://nodelist.outsidethebox.top/downloads/otb-install.py</code></pre>
+  <h3>2. Discover supported Geth services</h3>
+  <pre><code>python3 otb-install.py --probe</code></pre>
+  <h3>3. Review the installation plan</h3>
+  <pre><code>sudo python3 otb-install.py --plan</code></pre>
+  <h3>4. Check installation readiness</h3>
+  <pre><code>sudo python3 otb-install.py --preflight</code></pre>
+  <h3>5. Install and enroll the collector</h3>
+  <pre><code>sudo python3 otb-install.py --install</code></pre>
+  <div class="note">
+    The installer provides interactive prompts for selecting
+    the blockchain service and defining the collector identity.
+    Review the plan and preflight results before installation.
+    Public publication requires administrator approval.
+  </div>
+</section>
+
+<section id="operation">
+  <h2>How It Works</h2>
+  <ol>
+    <li>The collector queries its local Geth node through IPC.</li>
+    <li>It records local node details and observed peers.</li>
+    <li>Observations are sent to the central OTB receiver.</li>
+    <li>Collectors require administrator enrollment approval.</li>
+    <li>Approved observations contribute to the Public Explorer.</li>
+  </ol>
+  <p>
+    The default collection interval is 60 seconds.
+    Collection is read-only and does not manage the node's
+    blockchain synchronization or mining operations.
+  </p>
+</section>
+
+<section id="privacy">
+  <h2>Privacy &amp; Security</h2>
+  <p>
+    Collector participation involves sharing blockchain network
+    observations. Operators should understand that the following
+    information can become publicly visible:
+  </p>
+  <ul>
+    <li>The chosen collector name and advertised node identity.</li>
+    <li>The advertised enode and IP address.</li>
+    <li>Observed peer node identities and advertised addresses.</li>
+    <li>Network connectivity and synchronization observations.</li>
+  </ul>
+  <div class="note">
+    <strong>Before installing:</strong> Ensure the node's
+    advertised address is one you are comfortable making public.
+    It does not have to be your home IP address. Do not expose
+    private network details unintentionally.
+  </div>
+  <p>
+    The Collector App does not require wallet private keys,
+    and its node queries are intended to be read-only.
+  </p>
+</section>
+
+<section id="management">
+  <h2>Collector Management</h2>
+  <p>View all installer commands:</p>
+  <pre><code>python3 otb-install.py --help</code></pre>
+  <p>Common management commands:</p>
+  <pre><code>sudo python3 otb-install.py --list
+sudo python3 otb-install.py --validate
+sudo python3 otb-install.py --update
+sudo python3 otb-install.py --uninstall-preview</code></pre>
+  <p>
+    Directory administrators can approve, suspend, or revoke
+    collectors. Only approved collectors contribute observations
+    to the public node directory.
+  </p>
+</section>
+
+<section id="participation">
+  <h2>Community Participation</h2>
+  <p>
+    OutsideTheBox welcomes independent node operators who want
+    to improve public visibility into blockchain peer networks.
+  </p>
+  <p>
+    Multiple collectors operated from different locations and
+    network environments provide more useful observations than
+    a single collector alone.
+  </p>
+  <p>
+    Operators retain control of their own blockchain nodes.
+    The Collector App contributes network observations without
+    requiring access to public RPC services.
+  </p>
+  <div class="buttons">
+    <a class="button" href="/downloads/otb-install.py"
+       download="otb-install.py">↓ Download Installer</a>
+    <a class="button secondary" href="/">Explore the Network</a>
+  </div>
+</section>
+
+<footer>
+  OutsideTheBox Multichain Node Directory · Collector App v2.1.0
+</footer>
+</article>
+</main>
+</div>
+
+<script>
+const themeButton = document.getElementById("themeToggle");
+
+function applyTheme(theme) {
+  const light = theme === "light";
+  document.documentElement.classList.toggle("light", light);
+  themeButton.textContent = light ? "☾ Dark mode" : "☀ Light mode";
+  themeButton.setAttribute(
+    "aria-label",
+    light ? "Switch to dark mode" : "Switch to light mode"
+  );
+}
+
+let savedTheme = "dark";
+try {
+  savedTheme = localStorage.getItem("otb-node-theme") || "dark";
+} catch(e) {}
+
+applyTheme(savedTheme);
+
+themeButton.addEventListener("click", () => {
+  const next = document.documentElement.classList.contains("light")
+    ? "dark" : "light";
+  applyTheme(next);
+  try {
+    localStorage.setItem("otb-node-theme", next);
+  } catch(e) {}
+});
+</script>
+</body>
+</html>

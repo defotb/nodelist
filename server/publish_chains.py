@@ -37,6 +37,19 @@ for chain_id, chain in config["chains"].items():
         "collectors": collectors
     }
 
+# Prepare directories for every enabled blockchain.
+# Reject symlinks rather than writing outside the feed root.
+for chain_id in public["chains"]:
+    directory = TARGET.parent / chain_id
+
+    if directory.is_symlink():
+        raise SystemExit("Unsafe feed directory: " + chain_id)
+
+    directory.mkdir(mode=0o2750, exist_ok=True)
+
+    if not directory.is_dir():
+        raise SystemExit("Invalid feed directory: " + chain_id)
+
 if not public["chains"]:
     raise SystemExit("No enabled blockchains; unchanged")
 

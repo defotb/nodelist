@@ -3,15 +3,82 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>OTB Node Directory — Administration</title>
+<title>OutsideTheBox | Administrator</title>
+<link rel="icon" href="/favicon.ico">
+<link rel="apple-touch-icon" href="/favicon.png">
 <link rel="stylesheet" href="/admin/admin-dashboard-dev.css">
+
+
+
 </head>
-<body>
-<header>
-  <h1>OutsideTheBox — Node Administration</h1>
-  <small>ETHO / Etica collector management</small>
-  <div class="admin-version">
-    Administrator v2.1.0-dev
+<body data-settings-mode="server">
+<header class="otb-header">
+  <div class="otb-brand">
+    <img src="/otb-logo-400x400.png"
+         alt="OutsideTheBox logo"
+         class="otb-logo">
+
+    <div class="otb-brand-text">
+      <h1>OutsideTheBox</h1>
+      <div class="otb-heading">
+        Node Directory Administration
+      </div>
+      <div class="admin-version">
+        Administrator v3.0.0
+      </div>
+    </div>
+  </div>
+
+  <div class="otb-controls">
+    <button id="adminMenuToggle"
+            type="button"
+            aria-label="Open navigation menu"
+            aria-controls="adminNavigation"
+            aria-expanded="false">
+      ☰
+    </button>
+
+    <nav id="adminNavigation"
+         aria-label="Directory navigation">
+      <a href="https://nodelist.outsidethebox.top/">Public Explorer</a>
+      <a href="https://nodelist.outsidethebox.top/pending/pending-preview.html" target="_blank" rel="noopener noreferrer">Pending Explorer</a>
+    </nav>
+
+    <div class="otb-collector-links" aria-label="Collector App downloads">
+      <a class="otb-collector-link"
+         href="https://nodelist.outsidethebox.top/collector.html"
+         target="_blank"
+         rel="noopener noreferrer"
+         title="Collector installation instructions">
+        <strong>Collector Installation</strong>
+        <small>Setup &amp; documentation</small>
+      </a>
+      <a class="otb-collector-link"
+         href="https://nodelist.outsidethebox.top/downloads/otb-install.py"
+         download="otb-install.py"
+         title="Download OTB Collector installer">
+        <strong>↓ Download Collector</strong>
+        <small>v2.1.0 · Multichain</small>
+      </a>
+      <a class="otb-collector-link"
+         href="https://github.com/defotb/collector-app/releases"
+         target="_blank"
+         rel="noopener noreferrer"
+         title="OTB Collector App GitHub releases">
+        <strong>GitHub Releases</strong>
+        <small>Collector App</small>
+      </a>
+    </div>
+
+    <button id="adminThemeToggle"
+            type="button"
+            aria-label="Switch to light mode">
+      ☀ Light mode
+    </button>
+  </div>
+
+  <div class="otb-subtitle">
+    ETHO / Etica collector management
   </div>
 </header>
 <main>
@@ -31,16 +98,22 @@
     <div class="panel toolbar">
       <h2>Registered collectors</h2>
       <span id="identity" class="muted"></span>
+      <button id="admin-collectors-tab"
+              class="secondary" type="button">
+        Collectors
+      </button>
+      <button id="admin-settings-tab"
+              class="secondary" type="button">
+        Settings
+      </button>
       <button id="refresh" class="secondary" type="button">Refresh</button>
       <button id="logout" class="secondary" type="button">Logout</button>
     </div>
-    <div class="panel">
+    <div class="panel" id="admin-collectors-panel">
       <div class="toolbar">
         <label for="chain-filter">Blockchain</label>
         <select id="chain-filter">
           <option value="all">All chains</option>
-          <option value="etho">ETHO</option>
-          <option value="etica">Etica</option>
         </select>
         <span id="count" class="muted"></span>
       </div>
@@ -60,6 +133,38 @@
         </table>
       </div>
     </div>
+
+    <section id="admin-settings-panel" class="panel" hidden>
+      <h2>Blockchain Settings</h2>
+      <p class="muted">
+        Configure reference RPC and blockchain explorer endpoints.
+      </p>
+
+      <label for="settings-chain">Blockchain</label>
+      <select id="settings-chain">
+        <option value="etho">ETHO Protocol</option>
+        <option value="etica">Etica</option>
+        <option value="new">
+          + Add New Chain
+        </option>
+      </select>
+
+      <h3>RPC Endpoints</h3>
+      <div id="settings-rpc-fields"></div>
+
+      <h3>Explorer Endpoints</h3>
+      <div id="settings-explorer-fields"></div>
+
+      <p id="settings-status"
+         class="muted"
+         aria-live="polite"></p>
+
+      <button id="settings-save"
+              type="button"
+              disabled>
+        Save Changes
+      </button>
+    </section>
 
     <section id="operation-inspection" class="panel" hidden>
       <h2>Operation investigation</h2>
@@ -87,6 +192,8 @@
   <p id="notice" aria-live="polite"></p>
 </main>
 
+<script src="/admin/otb-unified-ui.js" defer></script>
+<script src="/admin/admin-settings-dev.js" defer></script>
 <script src="/admin/admin-dashboard-dev.js" defer></script>
 </body>
 </html>

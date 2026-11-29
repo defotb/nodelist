@@ -772,11 +772,17 @@ header .otb-controls .otb-collector-links {
 </div>
 <div class="otb-collector-links" aria-label="Collector App downloads">
   <a class="otb-collector-link"
+     href="/collector.html"
+     title="Collector installation instructions">
+    <strong>Collector Installation</strong>
+    <small>Setup &amp; documentation</small>
+  </a>
+  <a class="otb-collector-link"
      href="/downloads/otb-install.py"
      download="otb-install.py"
      title="Download OTB Collector installer">
     <strong>↓ Download Collector</strong>
-    <small>v1.0.1 · ETHO / Etica</small>
+    <small>v2.1.0 · Multichain</small>
   </a>
   <a class="otb-collector-link"
      href="https://github.com/defotb/collector-app/releases"
@@ -1054,7 +1060,13 @@ async function initChain() {
   const chainSelect = $("chainSelect");
   chainSelect.replaceChildren();
 
-  for(const [id, entry] of Object.entries(chains))
+  const orderedChains = Object.entries(chains).sort(
+    (a, b) => a[1].name.localeCompare(
+      b[1].name, undefined, {sensitivity: "base"}
+    )
+  );
+
+  for(const [id, entry] of orderedChains)
     chainSelect.add(new Option(entry.name, id));
 
   const params = new URLSearchParams(window.location.search);

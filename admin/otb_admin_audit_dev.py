@@ -18,7 +18,9 @@ ACTIONS = {
     "deny",
     "suspend",
     "enable",
-    "revoke"
+    "revoke",
+    "create_chain",
+    "settings_update"
 }
 
 OUTCOMES = {

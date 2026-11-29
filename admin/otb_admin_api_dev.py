@@ -13,7 +13,7 @@ from otb_admin_auth_dev import SessionStore
 from otb_admin_accounts_dev import authenticate_account
 from otb_admin_limit_dev import LoginLimiter
 import otb_registry_dev
-from otb_admin_adapter_dev import load_engine
+from otb_admin_adapter_dev import load_engine, load_production_engine
 from otb_admin_audit_dev import append_event
 from otb_admin_operations_dev import (
     open_private_directory, validate_id
@@ -29,15 +29,49 @@ from otb_admin_dispatch_dev import dispatch
 from otb_admin_csrf_dev import (
     create_csrf_token, verify_csrf_token
 )
+from otb_admin_settings_dev import (
+    load_settings_with_revision,
+    save_settings_if_current,
+    SettingsConflict
+)
+import otb_admin_settings_dev as settings_store
+import stat
 
 COOKIE = "otb_admin_session"
 ORIGIN = "https://nodelist.outsidethebox.top"
 
 
-def create_app(account_path, origin=ORIGIN, registration_dir=None, engine_root=None, audit_path=None, dashboard_dir=None, ledger_root=None):
+def create_app(account_path, origin=ORIGIN, registration_dir=None, engine_root=None, audit_path=None, dashboard_dir=None, ledger_root=None, settings_audit_path=None, production_engine=False):
     """Construct an isolated API without starting a server."""
     app = Flask(__name__)
     app.config["MAX_CONTENT_LENGTH"] = 4096
+
+    # Settings auditing is independent of collector transactions.
+    # Accept only the designated file in the private settings root.
+    if settings_audit_path is not None:
+        settings_audit_path = Path(settings_audit_path).absolute()
+        settings_root = settings_store.ROOT.absolute()
+
+        if (
+            settings_audit_path.name != "admin-settings-audit.jsonl"
+            or settings_audit_path.parent != settings_root
+            or ".." in settings_audit_path.parts
+            or settings_audit_path.is_symlink()
+        ):
+            raise ValueError("Invalid Settings audit destination")
+
+        # Reuse the secure directory verification already used
+        # for private administrator registration directories.
+        with open_registration_directory(settings_root):
+            pass
+
+        if settings_audit_path.exists():
+            info = settings_audit_path.stat()
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_mode & 0o077
+            ):
+                raise ValueError("Unsafe Settings audit file")
 
     account_path = Path(account_path)
     # Preserve path components for symlink validation.
@@ -57,7 +91,15 @@ def create_app(account_path, origin=ORIGIN, registration_dir=None, engine_root=N
     # all transaction and enrollment paths.
     admin_engine = None
 
-    if engine_root is not None:
+    if production_engine:
+        if engine_root is not None:
+            raise ValueError("Conflicting transaction engines")
+        admin_engine = load_production_engine()
+        engine_db = admin_engine.BASE
+        if registration_dir != engine_db:
+            raise ValueError("Production registry path mismatch")
+
+    elif engine_root is not None:
         engine_root = Path(engine_root).absolute()
 
         # Reject symlinked engine paths before load_engine()
@@ -91,12 +133,15 @@ def create_app(account_path, origin=ORIGIN, registration_dir=None, engine_root=N
                 "Audit destination requires isolated engine"
             )
 
-        isolated_root = Path(engine_root).resolve(strict=True)
+        if production_engine:
+            audit_root = settings_store.ROOT.resolve(strict=True)
+        else:
+            audit_root = Path(engine_root).resolve(strict=True)
 
         if audit_path.name != "admin-audit.jsonl":
             raise ValueError("Invalid administrator audit filename")
 
-        if audit_path.parent.resolve(strict=True) != isolated_root:
+        if audit_path.parent.resolve(strict=True) != audit_root:
             raise ValueError(
                 "Audit destination outside isolated root"
             )
@@ -212,7 +257,7 @@ def create_app(account_path, origin=ORIGIN, registration_dir=None, engine_root=N
         except Exception:
             result = None
             outcome = "error"
-            app.logger.error("Administrator transaction failed")
+            app.logger.exception("Administrator transaction failed")
             failure = error(503, "Collector transaction unavailable")
         else:
             outcome = "success"
@@ -246,14 +291,40 @@ def create_app(account_path, origin=ORIGIN, registration_dir=None, engine_root=N
             ),
             "/admin/admin-dashboard-dev.js": (
                 "admin-dashboard-dev.js", "text/javascript"
+            ),
+            "/admin/admin-settings-dev.js": (
+                "admin-settings-dev.js", "text/javascript"
+            ),
+            "/admin/otb-unified-ui.js": (
+                "otb-unified-ui.js", "text/javascript"
+            ),
+            "/otb-logo-400x400.png": (
+                "../web/otb-logo-400x400.png", "image/png"
+            ),
+            "/favicon.ico": (
+                "favicon.ico", "image/x-icon"
+            ),
+            "/favicon.png": (
+                "favicon.png", "image/png"
             )
         }
 
         for filename, _ in files.values():
             target = dashboard_dir / filename
+
             if not target.is_file() or target.is_symlink():
                 raise ValueError("Missing or unsafe dashboard asset")
-            if target.resolve().parent != dashboard_dir:
+
+            if filename == "../web/otb-logo-400x400.png":
+                web_dir = dashboard_dir.parent / "web"
+                if (
+                    web_dir.is_symlink()
+                    or web_dir.resolve() != dashboard_dir.parent / "web"
+                    or target.resolve() !=
+                        web_dir / "otb-logo-400x400.png"
+                ):
+                    raise ValueError("Unsafe OTB logo path")
+            elif target.resolve().parent != dashboard_dir:
                 raise ValueError("Dashboard asset escapes directory")
 
         csp = (
@@ -719,6 +790,192 @@ def create_app(account_path, origin=ORIGIN, registration_dir=None, engine_root=N
     @app.post("/admin/api/collectors/revoke")
     def revoke_collector_http():
         return collector_removal_http("revoke")
+
+    @app.get("/admin/api/chains")
+    def list_chains_http():
+        token, username = current_session()
+
+        if username is None:
+            return error(401, "Authentication required")
+
+        try:
+            config = json.loads(
+                settings_store.CHAIN_CONFIG.read_text()
+            )
+            chains = config["chains"]
+
+            result = [
+                {"id": chain_id, "name": entry["name"]}
+                for chain_id, entry in chains.items()
+            ]
+
+            if not result:
+                raise ValueError("Empty blockchain registry")
+
+        except (OSError, ValueError, TypeError, KeyError):
+            app.logger.error("Blockchain listing unavailable")
+            return error(503, "Blockchain listing unavailable")
+
+        return jsonify({"chains": result})
+
+    @app.post("/admin/api/chains")
+    def create_chain_http():
+        """Register a new blockchain through the administrator."""
+
+        token, username = current_session()
+
+        if username is None:
+            return error(401, "Authentication required")
+
+        if not same_origin():
+            return error(403, "Origin rejected")
+
+        if not verify_csrf_token(
+            token, request.headers.get("X-CSRF-Token")
+        ):
+            return error(403, "CSRF rejected")
+
+        if admin_engine is None or audit_path is None:
+            return error(503, "Administrator actions unavailable")
+
+        if not request.is_json:
+            return error(415, "JSON required")
+
+        data = request.get_json(silent=True)
+
+        if not isinstance(data, dict) or set(data) != {
+            "chain", "name", "network", "network_id"
+        }:
+            return error(400, "Invalid blockchain request")
+
+        chain = data["chain"]
+        name = data["name"]
+        network = data["network"]
+        network_id = data["network_id"]
+
+        if not all(isinstance(value, str) for value in (
+            chain, name, network, network_id
+        )):
+            return error(400, "Invalid blockchain fields")
+
+        if not (
+            re.fullmatch(r"[a-z][a-z0-9_-]{1,31}", chain)
+            and 1 <= len(name) <= 80
+            and name == name.strip()
+            and re.fullmatch(r"[A-Z][A-Z0-9_-]{1,31}", network)
+            and re.fullmatch(r"[0-9]{1,12}", network_id)
+            and int(network_id) > 0
+        ):
+            return error(400, "Invalid blockchain configuration")
+
+        result, failure = audited_action(
+            username, "create_chain", chain, chain,
+            lambda: admin_engine.create_chain(
+                chain, name, network, network_id
+            )
+        )
+
+        if failure is not None:
+            return failure
+
+        return jsonify({
+            "status": "created",
+            "blockchain": result
+        })
+
+    @app.get("/admin/api/settings")
+    def get_settings_http():
+        token, username = current_session()
+
+        if username is None:
+            return error(401, "Authentication required")
+
+        try:
+            result = load_settings_with_revision()
+        except (OSError, ValueError, TypeError):
+            app.logger.error("Administrator settings read failed")
+            return error(503, "Settings unavailable")
+
+        return jsonify(result)
+
+    @app.put("/admin/api/settings")
+    def save_settings_http():
+        token, username = current_session()
+
+        if username is None:
+            return error(401, "Authentication required")
+
+        # Settings writes must have an audit destination.
+        # Fail closed until settings audit integration is complete.
+        if settings_audit_path is None:
+            return error(503, "Settings writes require auditing")
+
+        if not same_origin():
+            return error(403, "Origin rejected")
+
+        if not verify_csrf_token(
+            token, request.headers.get("X-CSRF-Token")
+        ):
+            return error(403, "CSRF rejected")
+
+        if not request.is_json:
+            return error(415, "JSON required")
+
+        data = request.get_json(silent=True)
+
+        if (
+            not isinstance(data, dict)
+            or set(data) != {"settings", "revision"}
+        ):
+            return error(400, "Invalid settings request")
+
+        try:
+            append_event(
+                settings_audit_path, username, "settings_update",
+                "all", "settings", "attempt"
+            )
+        except (OSError, ValueError, TypeError):
+            app.logger.error("Settings audit attempt failed")
+            return error(503, "Settings audit unavailable")
+
+        try:
+            result = save_settings_if_current(
+                data["settings"],
+                data["revision"]
+            )
+        except SettingsConflict:
+            outcome = "rejected"
+            result = None
+            response = error(
+                409, "Settings changed; reload before saving"
+            )
+        except (ValueError, TypeError):
+            outcome = "rejected"
+            result = None
+            response = error(400, "Invalid settings configuration")
+        except OSError:
+            outcome = "error"
+            result = None
+            app.logger.error("Administrator settings write failed")
+            response = error(503, "Settings storage unavailable")
+        else:
+            outcome = "success"
+            response = jsonify(result)
+
+        try:
+            append_event(
+                settings_audit_path, username, "settings_update",
+                "all", "settings", outcome
+            )
+        except (OSError, ValueError, TypeError):
+            app.logger.error("Settings audit outcome failed")
+            return error(
+                503,
+                "Settings result requires verification; "
+                "audit outcome unavailable"
+            )
+
+        return response
 
     @app.post("/admin/api/logout")
     def logout():

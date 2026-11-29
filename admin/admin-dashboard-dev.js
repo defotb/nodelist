@@ -225,8 +225,7 @@ async function performCollectorAction(item, action) {
 
   const payload = {
     chain: item.chain,
-    collector: item.collector,
-    operation_id: operationId
+    collector: item.collector
   };
 
   if (endpoint === "status") {
@@ -336,6 +335,12 @@ async function performCollectorAction(item, action) {
       );
     }
 
+    // HTTP 400 is a rejected request, not an executed action.
+    if (response.status === 400) {
+      confirmOperation(item);
+      throw new Error("Collector request rejected (HTTP 400).");
+    }
+
     if (!response.ok) {
       throw new Error(
         "Collector action failed (HTTP " + response.status + ")."
@@ -345,11 +350,10 @@ async function performCollectorAction(item, action) {
     const confirmed = await response.json();
 
     if (
-      confirmed.status !== "success" ||
+      typeof confirmed.status !== "string" ||
       !confirmed.collector ||
       confirmed.collector.chain !== item.chain ||
-      confirmed.collector.collector !== item.collector ||
-      confirmed.verification_required !== false
+      confirmed.collector.collector !== item.collector
     ) {
       markCollectorUncertain(item, operationId);
       throw new Error(
@@ -640,6 +644,49 @@ function renderCollectors() {
   }
 }
 
+async function refreshChainFilter() {
+  const response = await apiRequest("/chains");
+
+  if (!response.ok) {
+    throw new Error("Unable to retrieve blockchain names.");
+  }
+
+  const data = await response.json();
+
+  if (!Array.isArray(data.chains) || !data.chains.length) {
+    throw new Error("Invalid blockchain listing.");
+  }
+
+  const filter = element("chain-filter");
+  const selected = filter.value;
+
+  const options = [new Option("All chains", "all")];
+
+  const ordered = [...data.chains].sort(
+    (a, b) => a.name.localeCompare(
+      b.name, undefined, {sensitivity: "base"}
+    )
+  );
+
+  for (const entry of ordered) {
+    if (
+      !entry ||
+      typeof entry.id !== "string" ||
+      typeof entry.name !== "string"
+    ) {
+      throw new Error("Invalid blockchain entry.");
+    }
+
+    options.push(new Option(entry.name, entry.id));
+  }
+
+  filter.replaceChildren(...options);
+
+  filter.value = data.chains.some(
+    entry => entry.id === selected
+  ) ? selected : "all";
+}
+
 async function refreshCollectors(showNotice = true) {
   const response = await apiRequest("/collectors");
 
@@ -659,9 +706,21 @@ async function refreshCollectors(showNotice = true) {
   }
 
   collectors = data.collectors;
+
+  let filterError = false;
+  try {
+    await refreshChainFilter();
+  } catch (error) {
+    filterError = true;
+    console.error("Blockchain filter refresh failed:", error);
+  }
+
   renderCollectors();
+
   if (showNotice) {
-    element("notice").textContent = "Collector listing updated.";
+    element("notice").textContent = filterError
+      ? "Collector listing updated; blockchain filter unavailable."
+      : "Collector listing updated.";
   }
 }
 

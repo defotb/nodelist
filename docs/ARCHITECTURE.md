@@ -77,6 +77,19 @@ public feeds for each supported blockchain.
 It combines information from multiple collectors and
 deduplicates observed nodes.
 
+The production publisher runs five stages in sequence:
+
+1. `publish_chains.py` publishes blockchain and collector configuration.
+2. `publish.py` generates approved collector observation feeds.
+3. `otb_tip_live.py` verifies and publishes ETHO/Etica Network Tips.
+4. `publish-pending-live.py` publishes pending-only observations
+   and regenerates the pending blockchain configuration.
+5. `sync-network-tips.py` shares verified reference heights
+   with the Pending Explorer.
+
+The publisher is triggered by the existing systemd timer.
+No separate production Network Tip or Pending timer is required.
+
 A network node independently observed by an authorized
 collector should remain published even if another
 collector is suspended or revoked.
@@ -153,15 +166,28 @@ transaction recovery, and audit requirements.
 
 ### 9. Pending Explorer
 
-The Pending Explorer is intended to display provisional
-or unconfirmed network information separately from
-approved production observations.
+The Pending Explorer is deployed at:
 
-Pending information must be clearly labeled as
-unconfirmed.
+    https://nodelist.outsidethebox.top/pending/pending-preview.html
 
-The public Pending Explorer is part of the planned
-unified v2.5.0 integration.
+Its feeds are published separately under:
+
+    /var/www/nodelist.outsidethebox.top/pending-feeds/
+
+Only eligible pending collector observations are included.
+
+The production publisher checks registration status,
+expiration, observation validity, and collector node identity
+before publishing pending observations.
+
+Approved observations remain in `/feeds/`; pending
+observations remain in `/pending-feeds/`.
+
+Both explorers use the same verified blockchain Network Tip,
+even when no pending collectors exist.
+
+Pending observations remain provisional and must not
+be represented as approved production observations.
 
 ## Data Flow
 
@@ -263,17 +289,21 @@ to be recovered or reconstructed.
 Recovery bytecode and private runtime data must
 remain outside the public Git repository.
 
-## Planned Release
+## v3.0.0 Integration Status
 
-The target unified release is:
+The production Public and Pending Explorers display v3.0.0.
 
-    v2.5.0
+Both interfaces support ETHO and Etica and use matching,
+verified blockchain Network Tips.
 
-This release is intended to align:
+The publication process regenerates approved feeds,
+pending feeds, and pending collector configuration.
 
-- Public Node Directory
-- Pending Explorer
-- Administrator
+The authenticated Administrator interface remains under
+production integration. Administrative write operations
+must not be considered released until their transaction
+and authorization paths have been verified.
 
-The version should not be considered released until
-integration and production testing are complete.
+The original recovered Python service source limitation
+also remains unresolved. GitHub alone is not yet a complete
+source-based disaster-recovery backup.

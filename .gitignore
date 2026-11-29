@@ -97,4 +97,21 @@ __pycache__/
 !pending/
 !pending/pending-preview.html
 !pending/publish-pending.py
+!publish_chains.py
+!receiver.py
+!otb-enrollment-server.py
+!admin/otb_admin_settings_dev.py
+!server/otb_tip_integration_dev.py
+!server/otb_tip_live.py
+!server/otb_alt_tip_source.py
+!server/otb_rpc_transport_dev.py
+!server/otb_tip_publish_dev.py
+!pending/sync-network-tips.py
+!web/collector.html
+!admin/admin-settings-dev.js
+!admin/otb-unified-ui.js
+!admin/favicon.ico
+!admin/favicon.png
+!admin/otb-admin.py
 # END REVIEWED SOURCE ALLOWLIST
+backups/

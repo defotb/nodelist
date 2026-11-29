@@ -17,12 +17,10 @@ from pathlib import Path
 
 VERSION = "v1.0.0{etho,etica}"
 
-BASE = (
-    Path(__file__).resolve().parent / "pending-test"
-).resolve()
-REGISTRATION = BASE / "registration"
+BASE = Path("/home/def/otb-node-directory")
+REGISTRATION = BASE / "private"
 
-CONFIG = REGISTRATION / "chains.json"
+CONFIG = BASE / "config/chains.json"
 TOKENS = REGISTRATION / "tokens.json"
 INVITES = REGISTRATION / "invitations.json"
 LOCK = REGISTRATION / "enroll.lock"
@@ -30,10 +28,10 @@ JOURNAL = REGISTRATION / "enroll-transaction.json"
 RECEIPTS = REGISTRATION / "uninstall-receipts.json"
 STATUS = REGISTRATION / "collector-status.json"
 
-WEB = BASE / "approved-feeds"
+WEB = Path("/var/www/nodelist.outsidethebox.top")
 
 HOST = "127.0.0.1"
-PORT = 18769
+PORT = 8767
 MAX_SIZE = 4096
 
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -170,10 +168,10 @@ def recover_pending():
     if removal is not None:
         if scope == "pending":
             incoming_dir = BASE / "incoming" / chain
-            public_dir = BASE / "feeds" / chain
+            public_dir = WEB / "pending-feeds" / chain
         else:
-            incoming_dir = BASE / "approved-incoming" / chain
-            public_dir = WEB / chain
+            incoming_dir = BASE / "incoming" / chain
+            public_dir = WEB / "feeds" / chain
 
         for directory in (incoming_dir, public_dir):
             target = directory / (collector + ".json")
@@ -214,6 +212,9 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     def do_POST(self):
+        if self.path == "/api/v1/register":
+            return self.do_register()
+
         if self.path == "/api/v1/unenroll":
             return self.do_unenroll()
 
@@ -382,6 +383,112 @@ class Handler(BaseHTTPRequestHandler):
                 500, {"error": "Internal server error"}
             )
 
+
+    def do_register(self):
+        """Issue a pending collector credential without an invitation."""
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+
+            if not 1 <= size <= MAX_SIZE:
+                return self.reply(413, {"error": "Invalid request size"})
+
+            content_type = self.headers.get(
+                "Content-Type", ""
+            ).split(";")[0].strip().lower()
+
+            if content_type != "application/json":
+                return self.reply(415, {"error": "JSON required"})
+
+            data = json.loads(self.rfile.read(size))
+
+            if not isinstance(data, dict) or set(data) != {
+                "chain", "collector", "enode"
+            }:
+                return self.reply(400, {"error": "Invalid registration"})
+
+            chain = data["chain"]
+            collector = data["collector"]
+            enode = data["enode"]
+
+            if not (
+                isinstance(chain, str)
+                and isinstance(collector, str)
+                and isinstance(enode, str)
+                and SAFE_NAME.fullmatch(chain)
+                and SAFE_NAME.fullmatch(collector)
+                and chain not in (".", "..")
+                and collector not in (".", "..")
+            ):
+                return self.reply(400, {"error": "Invalid identity"})
+
+            with LOCK.open("a+") as lock:
+                os.chmod(LOCK, 0o600)
+                fcntl.flock(lock, fcntl.LOCK_EX)
+
+                recover_pending()
+
+                config = read_json(CONFIG)
+                tokens = read_json(TOKENS)
+                registry = otb_registry.load_registry(STATUS)
+
+                # Bound the number of unauthenticated pending
+                # registrations. Count under the enrollment lock.
+                pending_total = sum(
+                    record.get("status") == "pending"
+                    for entries in registry["collectors"].values()
+                    for record in entries.values()
+                )
+
+                pending_chain = sum(
+                    record.get("status") == "pending"
+                    for record in registry["collectors"]
+                        .get(chain, {}).values()
+                )
+
+                if pending_total >= 20 or pending_chain >= 10:
+                    return self.reply(429, {
+                        "error": "Pending registration capacity reached"
+                    })
+
+                result = otb_registry.stage_provisional_registration(
+                    registry, tokens, config,
+                    chain, collector, enode
+                )
+
+                transaction = {
+                    "tokens": result["tokens"],
+                    "config": result["config"],
+                    "invitations": read_json(INVITES),
+                    "registry": result["registry"]
+                }
+
+                otb_consistency_dev.validate(
+                    result["tokens"],
+                    result["config"],
+                    result["registry"]
+                )
+
+                write_json(JOURNAL, transaction)
+                recover_pending()
+
+            return self.reply(200, {
+                "status": "pending",
+                "chain": chain,
+                "collector": collector,
+                "token": result["token"],
+                "expires_at": result["registry"]["collectors"]
+                    [chain][collector]["expires_at"]
+            })
+
+        except (ValueError, KeyError, TypeError):
+            return self.reply(
+                400, {"error": "Invalid registration request"}
+            )
+        except Exception:
+            self.log_error("Automatic registration failed")
+            return self.reply(
+                500, {"error": "Internal server error"}
+            )
 
     def do_unenroll(self):
         try:

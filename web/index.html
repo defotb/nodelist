@@ -935,7 +935,13 @@ async function initChain() {
   const chainSelect = $("chainSelect");
   chainSelect.replaceChildren();
 
-  for(const [id, entry] of Object.entries(chains))
+  const orderedChains = Object.entries(chains).sort(
+    (a, b) => a[1].name.localeCompare(
+      b[1].name, undefined, {sensitivity: "base"}
+    )
+  );
+
+  for(const [id, entry] of orderedChains)
     chainSelect.add(new Option(entry.name, id));
 
   const params = new URLSearchParams(window.location.search);
