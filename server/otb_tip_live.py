@@ -15,9 +15,13 @@ ROOT = Path("/var/www/nodelist.outsidethebox.top/feeds")
 
 def main():
     config = load_config()
+    registry_path = Path(__file__).resolve().parent.parent / 'config/chains.json'
+    registry = json.loads(registry_path.read_text())['chains']
     updates = []
 
     for chain in sorted(config["chains"]):
+        if not registry[chain].get('enabled', False):
+            continue
         tip = resolve_chain_tip(
             chain, config, query_block_number, query_block
         )

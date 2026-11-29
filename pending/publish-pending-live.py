@@ -263,6 +263,8 @@ def main():
     config = json.loads(CONFIG.read_text())["chains"]
 
     for chain, settings in config.items():
+        if not settings.get('enabled', False):
+            continue
         publish_chain(
             chain,
             settings,
@@ -278,7 +280,9 @@ def main():
 
     pending_chains = {}
 
-    for chain in config:
+    for chain, settings in config.items():
+        if not settings.get('enabled', False):
+            continue
         feed = json.loads(
             (OUTPUT / chain / "all.json").read_text()
         )

@@ -562,7 +562,7 @@ def create_chain(chain, name, network, network_id):
             "name": name,
             "network": network,
             "network_id": network_id,
-            "enabled": True,
+            "enabled": False,
             "collectors": []
         }
 
@@ -582,5 +582,5 @@ def create_chain(chain, name, network, network_id):
             "name": name,
             "network": network,
             "network_id": network_id,
-            "enabled": True
+            "enabled": False
         }

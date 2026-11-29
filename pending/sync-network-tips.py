@@ -14,7 +14,10 @@ def registered_chains():
     chains = data["chains"]
     if not isinstance(chains, dict) or not chains:
         raise ValueError("Invalid chain registry")
-    return tuple(sorted(chains))
+    return tuple(sorted(
+        chain for chain, settings in chains.items()
+        if settings.get('enabled', False)
+    ))
 
 
 

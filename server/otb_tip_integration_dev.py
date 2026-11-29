@@ -11,7 +11,7 @@ import otb_admin_settings_dev as settings_store
 
 from otb_alt_tip_source import resolve_chain_tip
 from otb_rpc_transport_dev import query_block_number, query_block
-from otb_tip_publish_dev import publish_tips
+from otb_tip_publish_dev import publish_tips, registered_chains
 
 
 # Same private database used by the authenticated browser test.
@@ -34,7 +34,7 @@ def resolve_all(query_rpc=query_block_number,
         chain: resolve_chain_tip(
             chain, config, query_rpc, query_hash
         )
-        for chain in sorted(config["chains"])
+        for chain in registered_chains()
     }
 
 
@@ -51,7 +51,7 @@ if __name__ == "__main__":
     # No live network requests from this entry point.
     config = load_config()
 
-    for chain in sorted(config["chains"]):
+    for chain in registered_chains():
         rpc_count = len(config["chains"][chain]["rpc"])
         explorer_count = len(config["chains"][chain]["explorer"])
 
