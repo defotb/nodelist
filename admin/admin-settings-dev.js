@@ -12,6 +12,12 @@
 
   const collectorsTab = $("admin-collectors-tab");
   const settingsTab = $("admin-settings-tab");
+  const blockchainsTab = $("admin-blockchains-tab");
+  const blockchainsPanel = $("admin-blockchains-panel");
+  const blockchainRows = $("blockchain-rows");
+  const blockchainCount = $("blockchain-count");
+  const blockchainStatus = $("blockchain-status");
+  const addBlockchainButton = $("admin-add-blockchain");
   const collectorsPanel = $("admin-collectors-panel");
   const settingsPanel = $("admin-settings-panel");
   const inspectionPanel = $("operation-inspection");
@@ -38,7 +44,10 @@
 
   if ([
     collectorsTab, settingsTab, collectorsPanel,
-    settingsPanel, chainSelect, rpcFields,
+    settingsPanel, blockchainsTab, blockchainsPanel,
+    blockchainRows, blockchainCount, blockchainStatus,
+    addBlockchainButton,
+    chainSelect, rpcFields,
     explorerFields, saveButton, status
   ].some(value => !value)) {
     console.error("OTB Settings: required elements missing.");
@@ -443,28 +452,259 @@
 
   function showView(view) {
     const settings = view === "settings";
+    const blockchains = view === "blockchains";
+    const collectors = view === "collectors";
+
     currentView = view;
 
-    collectorsPanel.hidden = settings;
+    collectorsPanel.hidden = !collectors;
+    blockchainsPanel.hidden = !blockchains;
     settingsPanel.hidden = !settings;
 
-    if (settings && inspectionPanel) {
+    if (!collectors && inspectionPanel) {
       inspectionPanel.hidden = true;
     }
 
-    collectorsTab.classList.toggle("active", !settings);
-    settingsTab.classList.toggle("active", settings);
-
-    collectorsTab.setAttribute("aria-pressed", String(!settings));
-    settingsTab.setAttribute("aria-pressed", String(settings));
+    for (const [tab, selected] of [
+      [collectorsTab, collectors],
+      [blockchainsTab, blockchains],
+      [settingsTab, settings]
+    ]) {
+      tab.classList.toggle("active", selected);
+      tab.setAttribute("aria-pressed", String(selected));
+    }
 
     const heading = collectorsTab.closest(".toolbar")?.querySelector("h2");
     if (heading) {
       heading.textContent = settings
         ? "Administrator Settings"
-        : "Registered collectors";
+        : blockchains
+          ? "Registered blockchains"
+          : "Registered collectors";
     }
   }
+
+  let blockchainActionBusy = false;
+  let blockchainVerificationRequired = false;
+
+  async function manageBlockchain(chain, action) {
+    if (
+      blockchainActionBusy ||
+      blockchainVerificationRequired ||
+      dialogOpen ||
+      serverSaveBusy
+    ) return;
+
+    const descriptions = {
+      enable: "Enable",
+      suspend: "Suspend",
+      resume: "Resume"
+    };
+
+    if (!descriptions[action]) return;
+
+    const name = chain.name || chain.id;
+
+    const warning = action === "suspend"
+      ? "This will disable collector submissions and withdraw " +
+        "the blockchain's public and pending feeds."
+      : action === "resume"
+        ? "This will reactivate the blockchain and allow " +
+          "publication and collector submissions to resume."
+        : "This will activate the registered blockchain.";
+
+    if (!window.confirm(
+      descriptions[action] + " " + name + "?\\n\\n" +
+      warning + "\\n\\nContinue?"
+    )) return;
+
+    blockchainActionBusy = true;
+    blockchainStatus.textContent =
+      descriptions[action] + " operation in progress...";
+
+    try {
+      const sessionResponse = await fetch("/admin/api/session", {
+        credentials: "same-origin",
+        cache: "no-store"
+      });
+
+      if (!sessionResponse.ok) {
+        throw new Error("Administrator session unavailable.");
+      }
+
+      const session = await sessionResponse.json();
+
+      if (typeof session.csrf_token !== "string") {
+        throw new Error("Administrator CSRF token unavailable.");
+      }
+
+      const response = await fetch(
+        "/admin/api/chains/" +
+          encodeURIComponent(chain.id) + "/" + action,
+        {
+          method: "POST",
+          credentials: "same-origin",
+          cache: "no-store",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CSRF-Token": session.csrf_token
+          },
+          body: JSON.stringify({})
+        }
+      );
+
+      const result = await response.json();
+
+      if (!response.ok) {
+        if (result.verification_required === true) {
+          blockchainVerificationRequired = true;
+          throw new Error(
+            "Outcome requires verification. Check the blockchain " +
+            "registry and published feeds before another action."
+          );
+        }
+
+        throw new Error(
+          result.error || "Blockchain operation rejected."
+        );
+      }
+
+      if (!result.blockchain ||
+          result.blockchain.chain !== chain.id) {
+        blockchainVerificationRequired = true;
+        throw new Error(
+          "Unexpected server response. Verify blockchain state."
+        );
+      }
+
+      await loadBlockchains();
+
+    } catch (error) {
+      blockchainStatus.textContent = error.message;
+
+    } finally {
+      blockchainActionBusy = false;
+    }
+  }
+
+  async function loadBlockchains() {
+    blockchainRows.replaceChildren();
+    blockchainCount.textContent = "";
+    blockchainStatus.textContent = "Loading blockchain registry...";
+
+    try {
+      const response = await fetch("/admin/api/chains", {
+        credentials: "same-origin",
+        cache: "no-store"
+      });
+
+      if (!response.ok) {
+        throw new Error(
+          "Blockchain registry unavailable (HTTP " +
+          response.status + ")."
+        );
+      }
+
+      const data = await response.json();
+
+      if (!Array.isArray(data.chains)) {
+        throw new Error("Invalid blockchain registry response.");
+      }
+
+      const sortedBlockchains = [...data.chains].sort((a, b) =>
+        String(a.name || a.id).localeCompare(
+          String(b.name || b.id),
+          undefined,
+          { sensitivity: "base" }
+        )
+      );
+
+      for (const chain of sortedBlockchains) {
+        const row = document.createElement("tr");
+        const values = [
+          chain.name,
+          chain.chain_id ?? "Not configured",
+          chain.network_id ?? "Not configured",
+          ({
+            active: "Active",
+            inactive: "Inactive",
+            suspended: "Suspended",
+            revoked: "Revoked"
+          })[chain.status] || "Unknown"
+        ];
+
+        for (const value of values) {
+          const cell = document.createElement("td");
+          cell.textContent = String(value);
+          row.appendChild(cell);
+        }
+
+        const actions = document.createElement("td");
+
+        const action = ({
+          active: "suspend",
+          inactive: "enable",
+          suspended: "resume"
+        })[chain.status];
+
+        actions.style.display = "flex";
+        actions.style.gap = "8px";
+        actions.style.flexWrap = "wrap";
+
+        if (!blockchainVerificationRequired) {
+          const editButton = document.createElement("button");
+          editButton.type = "button";
+          editButton.className = "secondary";
+          editButton.textContent = "Edit";
+
+          editButton.addEventListener("click", () => {
+            if (blockchainActionBusy || dialogOpen ||
+                serverSaveBusy || blockchainVerificationRequired) return;
+            void addNewChain(chain);
+          });
+
+          actions.appendChild(editButton);
+
+          if (action) {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "secondary";
+            button.textContent =
+              action.charAt(0).toUpperCase() + action.slice(1);
+
+            button.addEventListener("click", () => {
+              void manageBlockchain(chain, action);
+            });
+
+            actions.appendChild(button);
+          }
+        } else {
+          actions.textContent = "Verification required";
+        }
+
+        row.appendChild(actions);
+        blockchainRows.appendChild(row);
+      }
+
+      blockchainCount.textContent =
+        data.chains.length + " blockchain(s)";
+      blockchainStatus.textContent =
+        "Blockchain registry loaded.";
+
+    } catch (error) {
+      blockchainStatus.textContent = error.message;
+    }
+  }
+
+  blockchainsTab.addEventListener("click", async () => {
+    if (dialogOpen || serverSaveBusy) return;
+
+    if (currentView === "settings" &&
+        !(await confirmLeaving())) return;
+
+    showView("blockchains");
+    await loadBlockchains();
+  });
 
   collectorsTab.addEventListener("click", async () => {
     if (dialogOpen) return;
@@ -624,9 +864,19 @@
   });
 
 
-  async function addNewChain() {
-    if (!serverMode || !serverLoaded || dialogOpen) {
-      status.textContent = "Load authenticated Settings first.";
+  async function addNewChain(existing = null) {
+    const editing = existing !== null;
+
+    if (
+      !serverMode ||
+      (!editing && !serverLoaded) ||
+      dialogOpen ||
+      blockchainActionBusy ||
+      blockchainVerificationRequired ||
+      serverSaveBusy
+    ) {
+      blockchainStatus.textContent =
+        "Blockchain editor unavailable; verify current state.";
       return;
     }
 
@@ -636,17 +886,20 @@
     dialog.className = "settings-confirm-dialog";
 
     const heading = document.createElement("h2");
-    heading.textContent = "Add New Blockchain";
+    heading.textContent = editing
+      ? "Edit Blockchain — " + existing.name
+      : "Add New Blockchain";
 
     const form = document.createElement("form");
     form.style.display = "grid";
     form.style.gap = "12px";
 
     const fields = [
-      ["Blockchain name", "name", ""],
-      ["Chain identifier", "chain", ""],
-      ["Network ID", "network_id", ""],
-      ["Network label", "network", ""]
+      ["Blockchain name", "name", editing ? existing.name : ""],
+      ["Chain identifier", "chain", editing ? existing.id : ""],
+      ["Chain ID", "chain_id", editing ? (existing.chain_id ?? "") : ""],
+      ["Network ID", "network_id", editing ? (existing.network_id ?? "") : ""],
+      ["Network label", "network", editing ? existing.network : ""]
     ];
 
     const inputs = {};
@@ -657,9 +910,25 @@
 
       const input = document.createElement("input");
       input.type = "text";
-      input.required = true;
+      input.required = !editing ||
+        key === "name" || key === "chain" || key === "network";
       input.value = initial;
       input.name = key;
+
+      if (editing && (
+        key === "chain" ||
+        key === "network" ||
+        ((key === "chain_id" || key === "network_id") &&
+         initial !== "")
+      )) {
+        input.readOnly = true;
+      }
+
+      label.style.display = "grid";
+      label.style.gap = "6px";
+
+      input.style.width = "100%";
+      input.style.boxSizing = "border-box";
 
       label.appendChild(input);
       form.appendChild(label);
@@ -679,7 +948,9 @@
 
     const submit = document.createElement("button");
     submit.type = "submit";
-    submit.textContent = "Add Blockchain";
+    submit.textContent = editing
+      ? "Save Changes"
+      : "Add Blockchain";
 
     actions.append(cancel, submit);
     form.append(message, actions);
@@ -709,9 +980,26 @@
         )
       );
 
+      if (editing && !window.confirm(
+        "Save configuration changes to " + existing.name +
+        "?\n\nThe blockchain remains " +
+        (existing.status || "in its current state") + "."
+      )) return;
+
+      const editData = {
+        name: data.name,
+        chain_id: data.chain_id,
+        network_id: data.network_id
+      };
+
+      let editRequestStarted = false;
+      let editResponseVerified = false;
+
       submit.disabled = true;
       cancel.disabled = true;
-      message.textContent = "Registering blockchain...";
+      message.textContent = editing
+        ? "Saving blockchain configuration..."
+        : "Registering blockchain...";
 
       try {
         const sessionResponse = await fetch(
@@ -729,59 +1017,128 @@
           throw new Error("Administrator CSRF token unavailable.");
         }
 
-        const response = await fetch("/admin/api/chains", {
-          method: "POST",
+        const url = editing
+          ? "/admin/api/chains/" +
+            encodeURIComponent(existing.id) + "/config"
+          : "/admin/api/chains";
+
+        // From this point a failed connection may conceal a commit.
+        editRequestStarted = editing;
+
+        const response = await fetch(url, {
+          method: editing ? "PUT" : "POST",
           credentials: "same-origin",
           cache: "no-store",
           headers: {
             "Content-Type": "application/json",
             "X-CSRF-Token": session.csrf_token
           },
-          body: JSON.stringify(data)
+          body: JSON.stringify(editing ? editData : data)
         });
-
-        if (!response.ok) {
-          throw new Error(
-            "Chain registration returned HTTP " +
-            response.status +
-            ". Verify the registry before retrying."
-          );
-        }
 
         const result = await response.json();
 
-        if (
-          result.status !== "created" ||
-          result.blockchain?.chain !== data.chain
-        ) {
+        if (!response.ok) {
+          if (editing &&
+              result.verification_required !== true &&
+              response.status >= 400 &&
+              response.status < 500) {
+            editResponseVerified = true;
+          }
+
+          if (editing && result.verification_required === true) {
+            blockchainVerificationRequired = true;
+          }
+
           throw new Error(
-            "Registration response uncertain. Verify before retrying."
+            editing
+              ? (result.error || "Blockchain edit failed.")
+              : "Chain registration returned HTTP " +
+                response.status +
+                ". Verify the registry before retrying."
           );
         }
 
-        close();
-        await loadServerSettings();
-        if (serverLoaded && chains.includes(data.chain)) {
-          currentChain = data.chain;
-          chainSelect.value = data.chain;
-          renderSettings();
+        if (
+          editing
+            ? !["updated", "unchanged"].includes(result.status) ||
+              result.blockchain?.chain !== existing.id
+            : result.status !== "created" ||
+              result.blockchain?.chain !== data.chain
+        ) {
+          throw new Error(
+            "Blockchain response uncertain. Verify before retrying."
+          );
         }
 
-        if (serverLoaded && chains.includes(data.chain)) {
-          status.textContent =
-            "Blockchain " + data.chain +
-            " registered successfully.";
+        editResponseVerified = true;
+
+        close();
+
+        if (editing) {
+          await loadBlockchains();
+          blockchainStatus.textContent =
+            result.status === "updated"
+              ? "Blockchain configuration saved."
+              : "Blockchain configuration unchanged.";
+        } else {
+          await loadServerSettings();
+          if (currentView === "blockchains") {
+            await loadBlockchains();
+          }
+          if (serverLoaded && chains.includes(data.chain)) {
+            currentChain = data.chain;
+            chainSelect.value = data.chain;
+            renderSettings();
+          }
+
+          if (serverLoaded && chains.includes(data.chain)) {
+            status.textContent =
+              "Blockchain " + data.chain +
+              " registered successfully.";
+          }
         }
 
       } catch (error) {
-        message.textContent = error.message;
-        submit.disabled = false;
+        if (editing && editRequestStarted &&
+            !editResponseVerified) {
+          blockchainVerificationRequired = true;
+        }
+
+        message.textContent = blockchainVerificationRequired && editing
+          ? error.message +
+            " Verify the registry before another edit."
+          : error.message;
+
+        submit.disabled = editing && blockchainVerificationRequired;
         cancel.disabled = false;
       }
     });
 
     dialog.showModal();
   }
+
+  addBlockchainButton.addEventListener("click", async () => {
+    if (!serverMode || dialogOpen || serverSaveBusy) return;
+
+    addBlockchainButton.disabled = true;
+
+    try {
+      if (!serverLoaded) {
+        await loadServerSettings();
+      }
+
+      if (!serverLoaded) {
+        blockchainStatus.textContent =
+          "Unable to load Administrator Settings.";
+        return;
+      }
+
+      await addNewChain();
+    } finally {
+      addBlockchainButton.disabled = false;
+    }
+  });
 
   chainSelect.addEventListener("change", async () => {
     const nextChain = chainSelect.value;
@@ -791,11 +1148,6 @@
 
     if (dialogOpen) return;
     if (!(await confirmLeaving())) return;
-
-    if (nextChain === "new") {
-      await addNewChain();
-      return;
-    }
 
     currentChain = nextChain;
     chainSelect.value = nextChain;

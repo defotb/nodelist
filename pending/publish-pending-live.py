@@ -253,7 +253,7 @@ def publish_chain(chain, settings, records):
     )
 
 
-def main():
+def main_locked():
     if not REGISTRY.is_file():
         raise SystemExit(
             "STOP: Production registry missing — no feeds modified"
@@ -298,6 +298,18 @@ def main():
     )
 
     print("pending chain configuration published")
+
+
+def main():
+    import fcntl
+
+    lock_path = Path(
+        "/home/def/otb-node-directory/private/enroll.lock"
+    )
+
+    with lock_path.open("r") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        main_locked()
 
 
 if __name__ == "__main__":

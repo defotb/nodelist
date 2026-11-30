@@ -21,7 +21,7 @@ def registered_chains():
 
 
 
-def main():
+def main_locked():
     for chain in registered_chains():
         public = ROOT / "feeds" / chain / "all.json"
         pending = ROOT / "pending-feeds" / chain / "all.json"
@@ -72,6 +72,19 @@ def main():
                 os.unlink(temporary)
 
         print(f"{chain.upper()}: pending tip {height:,}")
+
+
+def main():
+    import fcntl
+    from pathlib import Path
+
+    lock_path = Path(
+        "/home/def/otb-node-directory/private/enroll.lock"
+    )
+
+    with lock_path.open("r") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        main_locked()
 
 
 if __name__ == "__main__":

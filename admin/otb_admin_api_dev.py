@@ -247,18 +247,40 @@ def create_app(account_path, origin=ORIGIN, registration_dir=None, engine_root=N
             )
 
         failure = None
+        blockchain_action = action in (
+            "chain_enable", "chain_suspend", "chain_resume",
+            "edit_chain"
+        )
 
         try:
             result = operation()
         except ValueError:
             result = None
             outcome = "rejected"
-            failure = error(409, "Collector action rejected")
+            if blockchain_action:
+                failure = (
+                    jsonify({
+                        "error": "Blockchain action rejected; verify current status",
+                        "verification_required": True
+                    }),
+                    409
+                )
+            else:
+                failure = error(409, "Collector action rejected")
         except Exception:
             result = None
             outcome = "error"
             app.logger.exception("Administrator transaction failed")
-            failure = error(503, "Collector transaction unavailable")
+            if blockchain_action:
+                failure = (
+                    jsonify({
+                        "error": "Blockchain outcome requires verification",
+                        "verification_required": True
+                    }),
+                    503
+                )
+            else:
+                failure = error(503, "Collector transaction unavailable")
         else:
             outcome = "success"
 
@@ -269,6 +291,14 @@ def create_app(account_path, origin=ORIGIN, registration_dir=None, engine_root=N
             )
         except (OSError, ValueError, TypeError):
             app.logger.error("Administrator audit outcome failed")
+            if blockchain_action:
+                return None, (
+                    jsonify({
+                        "error": "Blockchain outcome requires verification; audit unavailable",
+                        "verification_required": True
+                    }),
+                    503
+                )
             return None, error(
                 503,
                 "Transaction result requires verification; "
@@ -805,7 +835,18 @@ def create_app(account_path, origin=ORIGIN, registration_dir=None, engine_root=N
             chains = config["chains"]
 
             result = [
-                {"id": chain_id, "name": entry["name"]}
+                {
+                    "id": chain_id,
+                    "name": entry["name"],
+                    "chain_id": entry.get("chain_id"),
+                    "network": entry.get("network"),
+                    "network_id": entry.get("network_id"),
+                    "status": entry.get(
+                        "status",
+                        "active" if entry.get("enabled") else "inactive"
+                    ),
+                    "enabled": entry.get("enabled", False)
+                }
                 for chain_id, entry in chains.items()
             ]
 
@@ -844,17 +885,18 @@ def create_app(account_path, origin=ORIGIN, registration_dir=None, engine_root=N
         data = request.get_json(silent=True)
 
         if not isinstance(data, dict) or set(data) != {
-            "chain", "name", "network", "network_id"
+            "chain", "name", "network", "chain_id", "network_id"
         }:
             return error(400, "Invalid blockchain request")
 
         chain = data["chain"]
         name = data["name"]
         network = data["network"]
+        chain_id = data["chain_id"]
         network_id = data["network_id"]
 
         if not all(isinstance(value, str) for value in (
-            chain, name, network, network_id
+            chain, name, network, chain_id, network_id
         )):
             return error(400, "Invalid blockchain fields")
 
@@ -863,6 +905,8 @@ def create_app(account_path, origin=ORIGIN, registration_dir=None, engine_root=N
             and 1 <= len(name) <= 80
             and name == name.strip()
             and re.fullmatch(r"[A-Z][A-Z0-9_-]{1,31}", network)
+            and re.fullmatch(r"[0-9]{1,12}", chain_id)
+            and int(chain_id) > 0
             and re.fullmatch(r"[0-9]{1,12}", network_id)
             and int(network_id) > 0
         ):
@@ -871,7 +915,7 @@ def create_app(account_path, origin=ORIGIN, registration_dir=None, engine_root=N
         result, failure = audited_action(
             username, "create_chain", chain, chain,
             lambda: admin_engine.create_chain(
-                chain, name, network, network_id
+                chain, name, network, chain_id, network_id
             )
         )
 
@@ -880,6 +924,138 @@ def create_app(account_path, origin=ORIGIN, registration_dir=None, engine_root=N
 
         return jsonify({
             "status": "created",
+            "blockchain": result
+        })
+
+    @app.post("/admin/api/chains/<chain>/<action>")
+    def manage_chain_http(chain, action):
+        """Manage a registered blockchain through audited transactions."""
+
+        token, username = current_session()
+
+        if username is None:
+            return error(401, "Authentication required")
+
+        if not same_origin():
+            return error(403, "Origin rejected")
+
+        if not verify_csrf_token(
+            token, request.headers.get("X-CSRF-Token")
+        ):
+            return error(403, "CSRF rejected")
+
+        if admin_engine is None or audit_path is None:
+            return error(503, "Administrator actions unavailable")
+
+        if action not in ("enable", "suspend", "resume"):
+            return error(400, "Unsupported blockchain action")
+
+        if not re.fullmatch(r"[a-z][a-z0-9_-]{1,31}", chain):
+            return error(400, "Invalid blockchain identifier")
+
+        if not request.is_json:
+            return error(415, "JSON required")
+
+        data = request.get_json(silent=True)
+
+        if data != {}:
+            return error(400, "Unexpected blockchain action fields")
+
+        audit_action = "chain_" + action
+
+        if action == "suspend":
+            operation = lambda: admin_engine.suspend_chain(chain)
+        else:
+            operation = lambda: admin_engine.activate_chain(
+                chain, action
+            )
+
+        result, failure = audited_action(
+            username,
+            audit_action,
+            chain,
+            chain,
+            operation
+        )
+
+        if failure is not None:
+            return failure
+
+        return jsonify({
+            "status": result["status"],
+            "blockchain": result
+        })
+
+    @app.put("/admin/api/chains/<chain>/config")
+    def edit_chain_http(chain):
+        """Update blockchain metadata through an audited transaction."""
+
+        token, username = current_session()
+
+        if username is None:
+            return error(401, "Authentication required")
+
+        if not same_origin():
+            return error(403, "Origin rejected")
+
+        if not verify_csrf_token(
+            token, request.headers.get("X-CSRF-Token")
+        ):
+            return error(403, "CSRF rejected")
+
+        if admin_engine is None or audit_path is None:
+            return error(503, "Administrator actions unavailable")
+
+        if not re.fullmatch(r"[a-z][a-z0-9_-]{1,31}", chain):
+            return error(400, "Invalid blockchain identifier")
+
+        if not request.is_json:
+            return error(415, "JSON required")
+
+        data = request.get_json(silent=True)
+
+        if not isinstance(data, dict) or set(data) != {
+            "name", "chain_id", "network_id"
+        }:
+            return error(400, "Invalid blockchain edit fields")
+
+        name = data["name"]
+        chain_id = data["chain_id"]
+        network_id = data["network_id"]
+
+        if (
+            not isinstance(name, str)
+            or not 1 <= len(name) <= 80
+            or name != name.strip()
+            or not all(
+                isinstance(value, str)
+                and (
+                    value == ""
+                    or (
+                        re.fullmatch(r"[0-9]{1,12}", value)
+                        and int(value) > 0
+                    )
+                )
+                for value in (chain_id, network_id)
+            )
+        ):
+            return error(400, "Invalid blockchain configuration")
+
+        result, failure = audited_action(
+            username,
+            "edit_chain",
+            chain,
+            chain,
+            lambda: admin_engine.edit_chain(
+                chain, name, chain_id, network_id
+            )
+        )
+
+        if failure is not None:
+            return failure
+
+        return jsonify({
+            "status": "updated" if result["changed"] else "unchanged",
             "blockchain": result
         })
 

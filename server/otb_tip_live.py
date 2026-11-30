@@ -13,7 +13,7 @@ from otb_rpc_transport_dev import query_block_number, query_block
 ROOT = Path("/var/www/nodelist.outsidethebox.top/feeds")
 
 
-def main():
+def main_locked():
     config = load_config()
     registry_path = Path(__file__).resolve().parent.parent / 'config/chains.json'
     registry = json.loads(registry_path.read_text())['chains']
@@ -66,6 +66,19 @@ def main():
                 os.unlink(temporary)
 
         print(f"{chain.upper()}: published verified tip {height:,}")
+
+
+def main():
+    import fcntl
+    from pathlib import Path
+
+    lock_path = Path(
+        "/home/def/otb-node-directory/private/enroll.lock"
+    )
+
+    with lock_path.open("r") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        main_locked()
 
 
 if __name__ == "__main__":

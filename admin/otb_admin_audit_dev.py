@@ -20,6 +20,10 @@ ACTIONS = {
     "enable",
     "revoke",
     "create_chain",
+    "chain_enable",
+    "chain_suspend",
+    "chain_resume",
+    "edit_chain",
     "settings_update"
 }
 

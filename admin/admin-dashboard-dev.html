@@ -98,6 +98,10 @@
     <div class="panel toolbar">
       <h2>Registered collectors</h2>
       <span id="identity" class="muted"></span>
+      <button id="admin-blockchains-tab"
+              class="secondary" type="button">
+        Blockchains
+      </button>
       <button id="admin-collectors-tab"
               class="secondary" type="button">
         Collectors
@@ -134,6 +138,33 @@
       </div>
     </div>
 
+    <section id="admin-blockchains-panel" class="panel" hidden>
+      <div class="toolbar">
+        <button id="admin-add-blockchain"
+                type="button">
+          + Add Blockchain
+        </button>
+        <span id="blockchain-count" class="muted"></span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Blockchain</th>
+              <th>Chain ID</th>
+              <th>Network ID</th>
+              <th>Status</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="blockchain-rows"></tbody>
+        </table>
+      </div>
+      <p id="blockchain-status"
+         class="muted"
+         aria-live="polite"></p>
+    </section>
+
     <section id="admin-settings-panel" class="panel" hidden>
       <h2>Blockchain Settings</h2>
       <p class="muted">
@@ -144,9 +175,6 @@
       <select id="settings-chain">
         <option value="etho">ETHO Protocol</option>
         <option value="etica">Etica</option>
-        <option value="new">
-          + Add New Chain
-        </option>
       </select>
 
       <h3>RPC Endpoints</h3>

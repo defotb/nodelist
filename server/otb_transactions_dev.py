@@ -507,7 +507,7 @@ if __name__ == "__main__":
     print("No transactions executed.")
 
 
-def create_chain(chain, name, network, network_id):
+def create_chain(chain, name, network, chain_id, network_id):
     """Register a blockchain using the shared enrollment transaction."""
 
     import re
@@ -538,6 +538,13 @@ def create_chain(chain, name, network, network_id):
     ):
         raise ValueError("Invalid network ID")
 
+    if (
+        not isinstance(chain_id, str)
+        or not re.fullmatch(r"[0-9]{1,12}", chain_id)
+        or int(chain_id) < 1
+    ):
+        raise ValueError("Invalid chain ID")
+
     with LOCK.open("r") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
 
@@ -561,7 +568,9 @@ def create_chain(chain, name, network, network_id):
         config["chains"][chain] = {
             "name": name,
             "network": network,
+            "chain_id": chain_id,
             "network_id": network_id,
+            "status": "inactive",
             "enabled": False,
             "collectors": []
         }
@@ -581,6 +590,718 @@ def create_chain(chain, name, network, network_id):
             "chain": chain,
             "name": name,
             "network": network,
+            "chain_id": chain_id,
             "network_id": network_id,
+            "status": "inactive",
             "enabled": False
         }
+
+
+def stage_chain_config_edit(
+    config, chain, name, chain_id, network_id
+):
+    """Stage safe blockchain metadata changes without writing files."""
+
+    import re
+
+    if (
+        not isinstance(chain, str)
+        or not re.fullmatch(r"[a-z][a-z0-9_-]{1,31}", chain)
+    ):
+        raise ValueError("Invalid blockchain identifier")
+
+    if (
+        not isinstance(name, str)
+        or not 1 <= len(name) <= 80
+        or name != name.strip()
+    ):
+        raise ValueError("Invalid blockchain name")
+
+    if not isinstance(config, dict):
+        raise ValueError("Invalid blockchain configuration")
+
+    chains = config.get("chains")
+
+    if not isinstance(chains, dict):
+        raise ValueError("Invalid blockchain registry")
+
+    entry = chains.get(chain)
+
+    if not isinstance(entry, dict):
+        raise ValueError("Blockchain not registered")
+
+    updates = {}
+
+    for field, proposed in (
+        ("chain_id", chain_id),
+        ("network_id", network_id)
+    ):
+        if not isinstance(proposed, str):
+            raise ValueError("Invalid " + field)
+
+        existing = entry.get(field)
+
+        if existing is not None and (
+            not isinstance(existing, str)
+            or not re.fullmatch(r"[0-9]{1,12}", existing)
+            or int(existing) < 1
+        ):
+            raise ValueError("Invalid existing " + field)
+
+        if proposed == "":
+            updates[field] = existing
+            continue
+
+        if (
+            not re.fullmatch(r"[0-9]{1,12}", proposed)
+            or int(proposed) < 1
+        ):
+            raise ValueError("Invalid " + field)
+
+        if existing is not None and proposed != existing:
+            raise ValueError(
+                "Existing " + field + " cannot be replaced"
+            )
+
+        updates[field] = proposed
+
+    entry["name"] = name
+
+    for field, value in updates.items():
+        if value is not None:
+            entry[field] = value
+
+    return {
+        "chain": chain,
+        "name": entry["name"],
+        "network": entry["network"],
+        "chain_id": entry.get("chain_id"),
+        "network_id": entry.get("network_id"),
+        "status": entry.get(
+            "status",
+            "active" if entry.get("enabled") else "inactive"
+        ),
+        "enabled": entry["enabled"]
+    }
+
+
+def edit_chain(chain, name, chain_id, network_id):
+    """Edit blockchain metadata through the shared transaction journal."""
+
+    with LOCK.open("r") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+
+        recover_locked()
+
+        config = json.loads(enrollment.CONFIG.read_text())
+        tokens = json.loads((BASE / "tokens.json").read_text())
+        registry = otb_registry.load_registry(
+            BASE / "collector-status.json"
+        )
+
+        original_entry = json.loads(json.dumps(
+            config["chains"].get(chain)
+        ))
+
+        result = stage_chain_config_edit(
+            config, chain, name, chain_id, network_id
+        )
+
+        if config["chains"][chain] == original_entry:
+            result["changed"] = False
+            return result
+
+        staged = {
+            "tokens": tokens,
+            "registry": registry,
+            "config": config
+        }
+
+        commit_locked(staged)
+
+        result["changed"] = True
+        return result
+
+
+def stage_chain_transition(config, chain, action):
+    """Stage a blockchain status transition in an in-memory config.
+
+    Does not commit, publish, archive feeds, or modify live files.
+    Caller must perform those operations under the appropriate locks.
+    """
+
+    if not isinstance(config, dict):
+        raise ValueError("Invalid blockchain configuration")
+
+    chains = config.get("chains")
+    if not isinstance(chains, dict) or chain not in chains:
+        raise ValueError("Blockchain not registered")
+
+    entry = chains[chain]
+    if not isinstance(entry, dict):
+        raise ValueError("Invalid blockchain entry")
+
+    enabled = entry.get("enabled")
+    if not isinstance(enabled, bool):
+        raise ValueError("Invalid blockchain enabled flag")
+
+    # Legacy registrations have no explicit status.
+    status = entry.get("status")
+    if status is None:
+        status = "active" if enabled else "inactive"
+
+    expected_enabled = {
+        "active": True,
+        "inactive": False,
+        "suspended": False,
+        "revoked": False
+    }
+
+    if status not in expected_enabled:
+        raise ValueError("Invalid blockchain status")
+
+    if enabled is not expected_enabled[status]:
+        raise ValueError("Inconsistent blockchain status")
+
+    transitions = {
+        "enable": ("inactive", "active"),
+        "suspend": ("active", "suspended"),
+        "resume": ("suspended", "active")
+    }
+
+    if action not in transitions:
+        raise ValueError("Unsupported blockchain action")
+
+    required, resulting = transitions[action]
+
+    if status != required:
+        raise ValueError(
+            "Cannot " + action + " blockchain in " +
+            status + " state"
+        )
+
+    entry["status"] = resulting
+    entry["enabled"] = resulting == "active"
+
+    return {
+        "chain": chain,
+        "previous_status": status,
+        "status": resulting,
+        "enabled": entry["enabled"]
+    }
+
+
+def activate_chain(chain, action):
+    """Enable or resume a blockchain using the shared transaction journal.
+
+    Suspension requires coordinated feed withdrawal and is deliberately
+    not supported by this function.
+    """
+
+    if action not in ("enable", "resume"):
+        raise ValueError("Unsupported activation action")
+
+    if (
+        not isinstance(chain, str)
+        or not otb_registry.VALID_NAME.fullmatch(chain)
+        or chain in (".", "..")
+    ):
+        raise ValueError("Invalid blockchain identifier")
+
+    with LOCK.open("r") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+
+        recover_locked()
+
+        config = json.loads(enrollment.CONFIG.read_text())
+        tokens = json.loads((BASE / "tokens.json").read_text())
+        registry = otb_registry.load_registry(
+            BASE / "collector-status.json"
+        )
+
+        result = stage_chain_transition(
+            config, chain, action
+        )
+
+        staged = {
+            "tokens": tokens,
+            "registry": registry,
+            "config": config
+        }
+
+        commit_locked(staged)
+
+        if action == "resume":
+            result["archive_history"] = (
+                rotate_chain_feed_archives(
+                    chain, BASE / "suspended-feeds"
+                )
+            )
+
+        return result
+
+
+def withdraw_chain_feeds(chain, public_root, archive_root):
+    """Preserve and withdraw a blockchain's published directories.
+
+    Caller must coordinate the publishers before invoking this function.
+    Directory moves must be on the same filesystem. An interrupted
+    withdrawal may be retried without overwriting an archived directory.
+    """
+
+    import re
+
+    if (
+        not isinstance(chain, str)
+        or not re.fullmatch(r"[a-z][a-z0-9_-]{1,31}", chain)
+    ):
+        raise ValueError("Invalid blockchain identifier")
+
+    public_root = Path(public_root)
+    archive_root = Path(archive_root)
+
+    locations = (
+        ("public", public_root / "feeds"),
+        ("pending", public_root / "pending-feeds")
+    )
+
+    # Check every destination before moving anything.
+    plans = []
+
+    for label, root in locations:
+        source = root / chain
+        destination = archive_root / label / chain
+
+        if source.is_symlink() or destination.is_symlink():
+            raise RuntimeError("Symlink feed directory rejected")
+
+        if source.exists() and not source.is_dir():
+            raise RuntimeError("Invalid feed source")
+
+        if destination.exists() and not destination.is_dir():
+            raise RuntimeError("Invalid feed archive")
+
+        if source.exists() and destination.exists():
+            raise RuntimeError(
+                "Feed source and archive both exist: " + label
+            )
+
+        plans.append((label, source, destination))
+
+    result = {}
+
+    for label, source, destination in plans:
+        if source.exists():
+            destination.parent.mkdir(
+                parents=True, exist_ok=True, mode=0o700
+            )
+
+            source.rename(destination)
+            result[label] = "archived"
+
+        elif destination.exists():
+            result[label] = "already archived"
+
+        else:
+            result[label] = "no existing feed"
+
+        if source.exists() or source.is_symlink():
+            raise RuntimeError(
+                "Feed withdrawal incomplete: " + label
+            )
+
+    return result
+
+
+def suspend_chain(chain, public_root=None, archive_root=None):
+    """Commit suspension and withdraw feed directories.
+
+    Coordinated with publishers through the shared enrollment lock.
+    Interrupted feed withdrawals are reconciled during publication.
+    """
+
+    import re
+
+    if (
+        not isinstance(chain, str)
+        or not re.fullmatch(r"[a-z][a-z0-9_-]{1,31}", chain)
+    ):
+        raise ValueError("Invalid blockchain identifier")
+
+    if public_root is None:
+        public_root = Path(
+            "/var/www/nodelist.outsidethebox.top"
+        )
+
+    if archive_root is None:
+        archive_root = BASE / "suspended-feeds"
+
+    public_root = Path(public_root)
+    archive_root = Path(archive_root)
+
+    with LOCK.open("r") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+
+        recover_locked()
+
+        config = json.loads(enrollment.CONFIG.read_text())
+        tokens = json.loads((BASE / "tokens.json").read_text())
+        registry = otb_registry.load_registry(
+            BASE / "collector-status.json"
+        )
+
+        entry = config["chains"].get(chain)
+
+        if not isinstance(entry, dict):
+            raise ValueError("Blockchain not registered")
+
+        status = entry.get(
+            "status",
+            "active" if entry.get("enabled") else "inactive"
+        )
+
+        if status == "active":
+            # Validate without modifying the configuration yet.
+            staged_config = json.loads(json.dumps(config))
+            result = stage_chain_transition(
+                staged_config, chain, "suspend"
+            )
+
+            staged = {
+                "tokens": tokens,
+                "registry": registry,
+                "config": staged_config
+            }
+
+            # The shared transaction journal commits the registry
+            # before the feed directories are withdrawn.
+            commit_locked(staged)
+
+        elif status == "suspended":
+            if entry.get("enabled") is not False:
+                raise ValueError(
+                    "Inconsistent suspended blockchain"
+                )
+
+            # Allow completion of an interrupted withdrawal.
+            result = {
+                "chain": chain,
+                "previous_status": "suspended",
+                "status": "suspended",
+                "enabled": False
+            }
+
+        else:
+            raise ValueError(
+                "Cannot suspend blockchain in " + status + " state"
+            )
+
+        result["feeds"] = withdraw_chain_feeds(
+            chain, public_root, archive_root
+        )
+
+        result["listings"] = withdraw_chain_listings(
+            chain, public_root
+        )
+
+        # Verify withdrawal before reporting completion.
+        for category in ("feeds", "pending-feeds"):
+            directory = public_root / category
+
+            if (directory / chain).exists():
+                raise RuntimeError(
+                    "Suspended blockchain feed still published"
+                )
+
+            listing = json.loads(
+                (directory / "chains.json").read_text()
+            )
+
+            if chain in listing["chains"]:
+                raise RuntimeError(
+                    "Suspended blockchain still listed"
+                )
+
+        return result
+
+
+def withdraw_chain_listings(chain, public_root):
+    """Remove one chain from public and pending blockchain listings.
+
+    Caller holds the shared enrollment lock. This operation is
+    retryable, but cross-file crash recovery is handled separately.
+    """
+
+    import re
+    import stat
+
+    if (
+        not isinstance(chain, str)
+        or not re.fullmatch(r"[a-z][a-z0-9_-]{1,31}", chain)
+    ):
+        raise ValueError("Invalid blockchain identifier")
+
+    root = Path(public_root)
+
+    paths = (
+        root / "feeds" / "chains.json",
+        root / "pending-feeds" / "chains.json"
+    )
+
+    updates = []
+
+    # Validate both listings before modifying either.
+    for path in paths:
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError("Invalid blockchain listing: " + str(path))
+
+        data = json.loads(path.read_text())
+
+        if not isinstance(data, dict):
+            raise ValueError("Invalid blockchain listing")
+
+        chains = data.get("chains")
+
+        if not isinstance(chains, dict):
+            raise ValueError("Missing blockchain listing entries")
+
+        chains.pop(chain, None)
+        updates.append((path, data))
+
+    for path, data in updates:
+        fd, temporary = tempfile.mkstemp(
+            prefix=".chains-withdraw-",
+            dir=str(path.parent)
+        )
+
+        try:
+            mode = stat.S_IMODE(path.stat().st_mode)
+            os.fchmod(fd, mode)
+
+            with os.fdopen(fd, "w") as handle:
+                json.dump(data, handle, indent=2)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+
+            os.replace(temporary, path)
+
+            directory_fd = os.open(
+                str(path.parent), os.O_RDONLY
+            )
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+    return {
+        "chain": chain,
+        "public_listing": "updated",
+        "pending_listing": "updated"
+    }
+
+
+def reconcile_suspended_chains_locked(
+    config, public_root, archive_root
+):
+    """Complete unfinished withdrawals for suspended blockchains.
+
+    Caller must hold the shared enrollment lock. This function
+    does not modify blockchain registry records.
+    """
+
+    if not isinstance(config, dict):
+        raise ValueError("Invalid blockchain configuration")
+
+    chains = config.get("chains")
+    if not isinstance(chains, dict):
+        raise ValueError("Invalid blockchain registry")
+
+    recovered = []
+
+    for chain, entry in chains.items():
+        if not isinstance(entry, dict):
+            raise ValueError("Invalid blockchain entry")
+
+        if entry.get("status") != "suspended":
+            continue
+
+        if entry.get("enabled") is not False:
+            raise ValueError(
+                "Suspended blockchain remains enabled: " + chain
+            )
+
+        feeds = withdraw_chain_feeds(
+            chain, public_root, archive_root
+        )
+
+        listings = withdraw_chain_listings(
+            chain, public_root
+        )
+
+        for category in ("feeds", "pending-feeds"):
+            directory = Path(public_root) / category
+
+            if (directory / chain).exists():
+                raise RuntimeError(
+                    "Suspended feed still published: " + chain
+                )
+
+            listing = json.loads(
+                (directory / "chains.json").read_text()
+            )
+
+            if chain in listing["chains"]:
+                raise RuntimeError(
+                    "Suspended blockchain still listed: " + chain
+                )
+
+        recovered.append({
+            "chain": chain,
+            "feeds": feeds,
+            "listings": listings
+        })
+
+    return recovered
+
+
+def rotate_chain_feed_archives(chain, archive_root):
+    """Retain existing suspension archives before resuming a chain.
+
+    Caller must hold the shared enrollment lock.
+    Does not change blockchain registration or published feeds.
+    """
+
+    import re
+    import uuid
+
+    if (
+        not isinstance(chain, str)
+        or not re.fullmatch(r"[a-z][a-z0-9_-]{1,31}", chain)
+    ):
+        raise ValueError("Invalid blockchain identifier")
+
+    archive_root = Path(archive_root)
+
+    if archive_root.is_symlink():
+        raise RuntimeError("Symlink archive root rejected")
+
+    history = archive_root / "history" / chain
+
+    plans = []
+
+    for label in ("public", "pending"):
+        source = archive_root / label / chain
+
+        if source.is_symlink():
+            raise RuntimeError("Symlink archive rejected")
+
+        if source.exists():
+            if not source.is_dir():
+                raise RuntimeError("Invalid archive directory")
+
+            plans.append((label, source))
+
+    if not plans:
+        return {}
+
+    if history.is_symlink():
+        raise RuntimeError("Symlink archive history rejected")
+
+    history.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    result = {}
+
+    for label, source in plans:
+        while True:
+            identifier = uuid.uuid4().hex
+            destination = history / (label + "-" + identifier)
+
+            if not destination.exists() and not destination.is_symlink():
+                break
+
+        source.rename(destination)
+
+        if source.exists() or source.is_symlink():
+            raise RuntimeError("Archive rotation incomplete")
+
+        result[label] = str(destination)
+
+    return result
+
+
+def reconcile_active_chain_archives_locked(config, archive_root):
+    """Rotate leftover archives for active blockchains.
+
+    Caller must hold the shared enrollment lock.
+    Does not change registry records or public feeds.
+    """
+
+    if not isinstance(config, dict):
+        raise ValueError("Invalid blockchain configuration")
+
+    chains = config.get("chains")
+    if not isinstance(chains, dict):
+        raise ValueError("Invalid blockchain registry")
+
+    recovered = []
+
+    for chain, entry in chains.items():
+        if not isinstance(entry, dict):
+            raise ValueError("Invalid blockchain entry")
+
+        enabled = entry.get("enabled")
+        if not isinstance(enabled, bool):
+            raise ValueError("Invalid blockchain enabled flag")
+
+        status = entry.get(
+            "status",
+            "active" if enabled else "inactive"
+        )
+
+        if status != "active":
+            continue
+
+        if enabled is not True:
+            raise ValueError(
+                "Active blockchain is disabled: " + chain
+            )
+
+        rotated = rotate_chain_feed_archives(
+            chain, archive_root
+        )
+
+        if rotated:
+            recovered.append({
+                "chain": chain,
+                "archive_history": rotated
+            })
+
+    return recovered
+
+
+def reconcile_chain_publication_locked(
+    config, public_root, archive_root
+):
+    """Reconcile blockchain feeds before normal publication.
+
+    Caller must already hold the shared enrollment lock.
+    Does not acquire the lock or change registry records.
+    """
+
+    suspended = reconcile_suspended_chains_locked(
+        config, public_root, archive_root
+    )
+
+    active = reconcile_active_chain_archives_locked(
+        config, archive_root
+    )
+
+    return {
+        "suspended": suspended,
+        "active_archives": active
+    }

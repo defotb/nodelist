@@ -5,13 +5,39 @@ import json
 import os
 import re
 import tempfile
+import fcntl
 from pathlib import Path
 
 BASE = Path("/home/def/otb-node-directory")
 SOURCE = BASE / "config/chains.json"
 TARGET = Path("/var/www/nodelist.outsidethebox.top/feeds/chains.json")
 
+# Hold the shared enrollment lock for the entire publication.
+# The file descriptor remains open until this process exits.
+LOCK = BASE / "private/enroll.lock"
+lock_handle = LOCK.open("r")
+fcntl.flock(lock_handle, fcntl.LOCK_EX)
+
+# Reconcile interrupted blockchain lifecycle operations while
+# holding the shared enrollment lock, before publishing listings.
+import sys
+sys.path.insert(0, str(BASE / "server"))
+
+from otb_transactions_dev import reconcile_chain_publication_locked
+
 config = json.loads(SOURCE.read_text())
+
+recovery = reconcile_chain_publication_locked(
+    config,
+    TARGET.parent.parent,
+    BASE / "private/suspended-feeds"
+)
+
+print(
+    "Blockchain recovery:",
+    len(recovery["suspended"]), "suspended,",
+    len(recovery["active_archives"]), "archive rotations"
+)
 public = {"chains": {}}
 
 valid_id = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -36,9 +62,6 @@ for chain_id, chain in config["chains"].items():
         "name": chain["name"],
         "collectors": collectors
     }
-
-if not public["chains"]:
-    raise SystemExit("No enabled blockchains; unchanged")
 
 fd, temporary = tempfile.mkstemp(
     prefix=".chains-",
