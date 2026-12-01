@@ -254,9 +254,8 @@ def main():
             if settings.get("enabled"):
                 process_chain(chain, settings)
 
-
-if __name__ == "__main__":
-    main()
+        # Keep enrichment under the same enrollment lock.
+        publish_collector_versions()
 
 
 
@@ -285,6 +284,9 @@ def publish_collector_versions():
         raise ValueError("Invalid blockchain registry")
 
     for chain in sorted(chains):
+        if not chains[chain].get("enabled", False):
+            continue
+
         feed_path = output / chain / "all.json"
 
         if not feed_path.is_file():
@@ -372,4 +374,5 @@ def publish_collector_versions():
             print("Collector versions published:", target)
 
 
-publish_collector_versions()
+if __name__ == "__main__":
+    main()
