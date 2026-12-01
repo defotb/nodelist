@@ -61,6 +61,15 @@ def process_chain(chain, settings):
     source_dir = INCOMING / chain
     output_dir = WEB / chain
 
+    # Prepare publication directory for newly enabled chains.
+    if output_dir.is_symlink():
+        raise RuntimeError("Symlinked blockchain feed directory")
+
+    output_dir.mkdir(mode=0o750, exist_ok=True)
+
+    if not output_dir.is_dir():
+        raise RuntimeError("Invalid blockchain feed directory")
+
     merged = {}
     edges = set()
     timestamps = []
