@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# OTB Universal Collector Installer v1.0.1{etho,etica}
+# OTB Universal Collector Installer v3.0.0-universal
 
 import argparse
 import json
@@ -10,12 +10,71 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION = "v1.0.1{etho,etica}"
+VERSION = "v3.0.0-universal"
 
-NETWORKS = {
-    "etica": "61803",
-    "etho": "1313114",
-}
+REGISTRY_URL = (
+    "https://nodelist.outsidethebox.top/api/v1/chains"
+)
+
+
+def load_chain_registry():
+    """Retrieve active, administrator-approved blockchains."""
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(
+            REGISTRY_URL, timeout=10
+        ) as response:
+            payload = response.read(65537)
+
+        if len(payload) > 65536:
+            raise ValueError("Registry response too large")
+
+        document = json.loads(payload)
+
+        if document.get("version") != 1:
+            raise ValueError("Unsupported registry version")
+
+        entries = document.get("chains")
+
+        if not isinstance(entries, dict) or not entries:
+            raise ValueError("Empty or invalid chain registry")
+
+        chains = {}
+
+        for identifier, entry in entries.items():
+            if not isinstance(identifier, str) or not re.fullmatch(
+                r"[a-z0-9_-]+", identifier
+            ):
+                raise ValueError("Invalid chain identifier")
+
+            if not isinstance(entry, dict):
+                raise ValueError("Invalid chain entry")
+
+            chain_id = entry.get("chain_id")
+            network_id = entry.get("network_id")
+
+            if not all(
+                isinstance(value, str) and value.isdecimal()
+                for value in (chain_id, network_id)
+            ):
+                raise ValueError(
+                    "Invalid chain/network IDs for " + identifier
+                )
+
+            chains[identifier] = {
+                "name": entry.get("name", identifier),
+                "chain_id": chain_id,
+                "network_id": network_id,
+            }
+
+        return chains
+
+    except Exception as exc:
+        raise RuntimeError(
+            "Cannot load approved chain registry: " + str(exc)
+        ) from exc
+
 
 RPC_CHECK = r'''
 import json
@@ -24,31 +83,49 @@ import sys
 
 ipc = sys.argv[1]
 
-request = json.dumps({
-    "jsonrpc": "2.0",
-    "method": "net_version",
-    "params": [],
-    "id": 1
-}).encode() + b"\n"
 
-with socket.socket(socket.AF_UNIX) as s:
-    s.settimeout(5)
-    s.connect(ipc)
-    s.sendall(request)
+def rpc_call(method):
+    request = json.dumps({
+        "jsonrpc": "2.0",
+        "method": method,
+        "params": [],
+        "id": 1
+    }).encode() + b"\n"
 
-    response = b""
-    while b"\n" not in response:
-        chunk = s.recv(4096)
-        if not chunk:
-            raise RuntimeError("IPC closed")
-        response += chunk
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(5)
+        s.connect(ipc)
+        s.sendall(request)
 
-result = json.loads(response.split(b"\n", 1)[0])
+        response = b""
+        while b"\n" not in response:
+            chunk = s.recv(4096)
+            if not chunk:
+                raise RuntimeError("IPC closed")
+            response += chunk
+            if len(response) > 65536:
+                raise RuntimeError("IPC response too large")
 
-if result.get("error"):
-    raise RuntimeError(str(result["error"]))
+    result = json.loads(response.split(b"\n", 1)[0])
 
-print(result["result"])
+    if result.get("error"):
+        raise RuntimeError(str(result["error"]))
+
+    return result["result"]
+
+
+network_id = str(rpc_call("net_version"))
+chain_value = rpc_call("eth_chainId")
+
+if not isinstance(chain_value, str) or not chain_value.startswith("0x"):
+    raise RuntimeError("Invalid eth_chainId response")
+
+chain_id = str(int(chain_value, 16))
+
+print(json.dumps({
+    "network_id": network_id,
+    "chain_id": chain_id
+}))
 '''
 
 
@@ -121,12 +198,9 @@ def identify_service(service):
     elif not ipc and datadir:
         ipc = str(Path(datadir) / "geth.ipc")
 
-    if "--etica" in args or "geth-etica" in executable:
-        chain = "etica"
-    elif network == NETWORKS["etho"]:
-        chain = "etho"
-    else:
-        chain = "unknown"
+    # Chain identity is determined by discover() using both
+    # live RPC identifiers and the approved registry.
+    chain = "unknown"
 
     return {
         "service": service,
@@ -168,7 +242,9 @@ def check_ipc(item):
             timeout=10
         ).strip()
 
-        return result, None
+        identity = json.loads(result)
+        item["actual_chain_id"] = identity["chain_id"]
+        return identity["network_id"], None
 
     except subprocess.CalledProcessError as exc:
         message = exc.stderr.strip().splitlines()
@@ -179,6 +255,8 @@ def check_ipc(item):
 
 
 def discover():
+    registry = load_chain_registry()
+
     units = systemctl(
         "list-unit-files",
         "--type=service",
@@ -202,28 +280,38 @@ def discover():
         try:
             item = identify_service(service)
 
-            if item:
-                item["actual_network"], item["error"] = (
-                    check_ipc(item)
-                )
+            if not item:
+                continue
 
-                for chain, network_id in NETWORKS.items():
-                    if item["actual_network"] == network_id:
-                        item["chain"] = chain
+            item["actual_chain_id"] = None
+            item["actual_network"], item["error"] = check_ipc(item)
 
-                found.append(item)
+            # Never trust executable names or Network ID alone.
+            item["chain"] = "unknown"
+
+            matches = [
+                identifier
+                for identifier, entry in registry.items()
+                if item["actual_chain_id"] == entry["chain_id"]
+                and item["actual_network"] == entry["network_id"]
+            ]
+
+            if len(matches) == 1:
+                item["chain"] = matches[0]
+            elif len(matches) > 1:
+                item["error"] = "Ambiguous blockchain identity"
+            elif not item["error"]:
+                item["error"] = "No approved registry match"
+
+            found.append(item)
 
         except Exception as exc:
             print("Discovery warning:", service, exc)
 
     return sorted(
         found,
-        key=lambda x: (
-            x["chain"],
-            x["service"]
-        )
+        key=lambda x: (x["chain"], x["service"])
     )
-
 
 
 def installation_plan():
@@ -232,15 +320,18 @@ def installation_plan():
     if os.geteuid() != 0:
         raise SystemExit("Run with sudo")
 
+    registry = load_chain_registry()
     found = []
 
     for item in discover():
-        expected = NETWORKS.get(item["chain"])
+        expected = registry.get(item["chain"])
 
         if (
             item["state"] == "active"
             and expected is not None
-            and item["actual_network"] == expected
+            and item.get("error") is None
+            and item.get("actual_chain_id") == expected["chain_id"]
+            and item["actual_network"] == expected["network_id"]
         ):
             found.append(item)
 
@@ -310,6 +401,7 @@ def installation_plan():
     print("Linux account:   ", item["user"])
     print("Primary group ID:", account.pw_gid)
     print("IPC socket:      ", item["ipc"])
+    print("Chain ID:        ", item["actual_chain_id"])
     print("Network ID:      ", item["actual_network"])
     print("Configuration:   ", config)
     print("Data directory:  ", data)
@@ -325,6 +417,7 @@ def installation_plan():
         "user": item["user"],
         "group_id": account.pw_gid,
         "ipc": item["ipc"],
+        "chain_id": item["actual_chain_id"],
         "network_id": item["actual_network"],
         "identity": identity,
         "config": str(config),
@@ -376,6 +469,12 @@ def main():
     )
 
     mode.add_argument(
+        "--update",
+        action="store_true",
+        help="Discover and update existing collector installations"
+    )
+
+    mode.add_argument(
         "--list",
         action="store_true",
         help="List locally installed OTB collectors"
@@ -418,6 +517,10 @@ def main():
         resume_collector()
         return
 
+    if args.update:
+        update_collector()
+        return
+
     if args.list:
         list_collectors()
         return
@@ -438,15 +541,18 @@ def main():
     print("Mode: Read-only discovery")
     print()
 
+    registry = load_chain_registry()
     found = discover()
 
     for i, item in enumerate(found, 1):
-        expected = NETWORKS.get(item["chain"])
+        expected = registry.get(item["chain"])
 
         verified = (
             item["state"] == "active"
             and expected is not None
-            and item["actual_network"] == expected
+            and item.get("error") is None
+            and item.get("actual_chain_id") == expected["chain_id"]
+            and item["actual_network"] == expected["network_id"]
         )
 
         print("[%d] %s" % (i, item["service"]))
@@ -455,6 +561,7 @@ def main():
         print("    Linux user:", item["user"])
         print("    Datadir:", item["datadir"])
         print("    IPC:", item["ipc"])
+        print("    Chain ID:", item.get("actual_chain_id"))
         print("    Network ID:", item["actual_network"])
         print("    Verified:", verified)
 
@@ -468,8 +575,12 @@ def main():
         "Verified services:",
         sum(
             item["state"] == "active"
+            and registry.get(item["chain"]) is not None
+            and item.get("error") is None
+            and item.get("actual_chain_id")
+                == registry[item["chain"]]["chain_id"]
             and item["actual_network"]
-                == NETWORKS.get(item["chain"])
+                == registry[item["chain"]]["network_id"]
             for item in found
         )
     )
@@ -525,8 +636,31 @@ def installation_preflight(plan):
                 + str(path)
             )
 
-    if plan["network_id"] != NETWORKS[plan["chain"]]:
-        raise SystemExit("STOP: Blockchain network mismatch")
+    registry = load_chain_registry()
+    expected = registry.get(plan["chain"])
+
+    if expected is None:
+        raise SystemExit("STOP: Blockchain is not currently approved")
+
+    identity = {
+        "ipc": plan["ipc"],
+        "user": plan["user"],
+    }
+
+    actual_network, error = check_ipc(identity)
+
+    if error:
+        raise SystemExit("STOP: Geth IPC verification failed: " + error)
+
+    actual_chain_id = identity.get("actual_chain_id")
+
+    if (
+        actual_chain_id != expected["chain_id"]
+        or actual_network != expected["network_id"]
+        or plan["chain_id"] != actual_chain_id
+        or plan["network_id"] != actual_network
+    ):
+        raise SystemExit("STOP: Blockchain identity mismatch")
 
     for directory in (
         Path("/usr/local/lib/otb-collector"),
@@ -547,7 +681,8 @@ def installation_preflight(plan):
             print("Directory:", directory, "WILL CREATE")
 
     print("Geth user:", account.pw_name)
-    print("Network:", plan["network_id"], "OK")
+    print("Chain ID:", actual_chain_id, "OK")
+    print("Network ID:", actual_network, "OK")
     print("Installation paths: available")
     if needs_setup:
         print("Preflight: READY FOR AUTOMATIC SETUP")
@@ -558,6 +693,141 @@ def installation_preflight(plan):
 
 
 
+
+
+def component_download_name(name):
+    """Select the current component download."""
+    filenames = {
+        "otb-collect.py": "otb-collect.py",
+        "otb-run.py": "otb-run.py",
+        "otb-push.py": "otb-push.py",
+    }
+
+    return filenames[name]
+
+
+def upgrade_shared_components():
+    """Upgrade recognized collector scripts with rollback on failure."""
+    import hashlib
+    import shutil
+    import tempfile
+    import urllib.request
+
+    if os.geteuid() != 0:
+        raise RuntimeError("Shared software upgrade requires root")
+
+    shared = Path("/usr/local/lib/otb-collector")
+
+    if shared.is_symlink() or not shared.is_dir():
+        raise RuntimeError("Unsafe shared software directory")
+
+    # Original collector component hashes, followed by current hashes.
+    versions = {
+        "otb-collect.py": (
+            "41bb654e4c53ffbd5db8ae51440348061752efcf6aeadeff6f3355e509489e06",
+            "3d1845308a1ca83748fbf117e1580b49def4d2a9bf988926ead1936a74e1842c",
+            "bd7892f4e7c9a730553c091758f4c8080792486b9307c28ccab15f9a3336dd1e",
+            "bf6ac6e6fb387688c25bb436ae8fe9d3d527317f29f09cfa19e2503e05c80b58",
+            "3dd5001c59bcc459b97932c6932df17a9ff0c802a345822ef8c3c5b617381b70",
+        ),
+        "otb-push.py": (
+            "91ed5ca9128feed9639beb29531fb32338f7728081f33d32bf19372ecc76ed4b",
+            "c03e1a31d84d5c3433164266aa45e3a2139ff7943184a6e12557090493b98775",
+            "6fe55573d44b04b1bfc82d13e61babede2c9def116f0b58332593aed6c8aacfd",
+            "3206b398c851fb6598ab819f0c9858c4027253845df5b9e718fe3d8586e07b97",
+        ),
+        "otb-run.py": (
+            "f682561f49cafafe248acf300706a52a09c4b50bda25fd501bf82597a742f77e",
+            "0563c5d35148870adef2b102283c8e318d5e7d636610adb662c2ae87f38268d7",
+            "d4f343859efcf11fb0ec26b1e63c4a284e0917842d83daab4c9795eb9fbd9959",
+            "36527ca9c0da7c9cf819f9b8b2ab4397cc4e3475b2e74f3efe8bd03d7f3833ca",
+        ),
+    }
+
+    base_url = "https://nodelist.outsidethebox.top/downloads/"
+    staged = {}
+    originals = {}
+
+    # Verify everything before changing any installed file.
+    for name, hashes in versions.items():
+        new_hash = hashes[-1]
+        target = shared / name
+
+        if target.is_symlink() or not target.is_file():
+            raise RuntimeError("Missing or unsafe component: " + name)
+
+        original = target.read_bytes()
+        actual = hashlib.sha256(original).hexdigest()
+
+        if actual not in hashes:
+            raise RuntimeError(
+                "Unrecognized installed component: " + name
+            )
+
+        originals[name] = original
+
+        if actual == new_hash:
+            print("Already current:", name)
+            continue
+
+        with urllib.request.urlopen(
+            base_url + component_download_name(name), timeout=20
+        ) as response:
+            content = response.read(1024 * 1024 + 1)
+
+        if len(content) > 1024 * 1024:
+            raise RuntimeError("Download too large: " + name)
+
+        if hashlib.sha256(content).hexdigest() != new_hash:
+            raise RuntimeError("Replacement checksum mismatch: " + name)
+
+        compile(content, name, "exec")
+        staged[name] = content
+        print("Verified replacement:", name)
+
+    if not staged:
+        print("All shared components are current.")
+        return True
+
+    answer = input(
+        "Replace verified shared scripts? [yes/NO]: "
+    ).strip().lower()
+
+    if answer != "yes":
+        print("Shared software update cancelled.")
+        return False
+
+    replaced = []
+
+    def replace_file(name, content):
+        target = shared / name
+        fd, temporary = tempfile.mkstemp(
+            prefix=".otb-upgrade-", dir=str(shared)
+        )
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chown(temporary, 0, 0)
+            os.chmod(temporary, 0o755)
+            os.replace(temporary, target)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+    try:
+        for name, content in staged.items():
+            replace_file(name, content)
+            replaced.append(name)
+    except Exception:
+        for name in reversed(replaced):
+            replace_file(name, originals[name])
+        raise
+
+    print("Shared collector software updated.")
+    print("Existing collector tokens and configurations unchanged.")
+    return True
 
 
 def prepare_shared_prerequisites():
@@ -577,11 +847,11 @@ def prepare_shared_prerequisites():
 
     checksums = {
         "otb-collect.py":
-            "41bb654e4c53ffbd5db8ae51440348061752efcf6aeadeff6f3355e509489e06",
+            "3dd5001c59bcc459b97932c6932df17a9ff0c802a345822ef8c3c5b617381b70",
         "otb-push.py":
-            "91ed5ca9128feed9639beb29531fb32338f7728081f33d32bf19372ecc76ed4b",
+            "3206b398c851fb6598ab819f0c9858c4027253845df5b9e718fe3d8586e07b97",
         "otb-run.py":
-            "f682561f49cafafe248acf300706a52a09c4b50bda25fd501bf82597a742f77e",
+            "36527ca9c0da7c9cf819f9b8b2ab4397cc4e3475b2e74f3efe8bd03d7f3833ca",
     }
 
     if os.geteuid() != 0:
@@ -721,7 +991,8 @@ def prepare_collector(plan):
         "collector": plan["collector"],
         "ipc": plan["ipc"],
         "output": str(output),
-        "token_file": str(token)
+        "token_file": str(token),
+        "collector_app_version": VERSION.split("-", 1)[0].split("{", 1)[0]
     }
 
     # Config contains paths and identity, never the token itself.
@@ -1027,6 +1298,440 @@ def install_collector():
 
 
 
+def select_managed_update():
+    """Select and validate an existing managed installation."""
+    if os.geteuid() != 0:
+        raise SystemExit("Update requires sudo")
+
+    config_root = Path("/etc/otb-collector")
+    data_root = Path("/var/lib/otb-collector")
+    unit_root = Path("/etc/systemd/system")
+
+    if config_root.is_symlink() or not config_root.is_dir():
+        raise SystemExit("STOP: Invalid collector configuration directory")
+
+    found = []
+
+    for config in sorted(config_root.glob("*.json")):
+        if config.is_symlink():
+            raise SystemExit("STOP: Collector configuration symlink")
+
+        settings = json.loads(config.read_text())
+        chain = settings.get("chain")
+        collector = settings.get("collector")
+
+        if not valid_chain_identifier(chain):
+            continue
+
+        if not isinstance(collector, str) or not re.fullmatch(
+            r"[A-Za-z0-9_.-]+", collector
+        ) or collector in (".", ".."):
+            raise SystemExit("STOP: Invalid collector identity")
+
+        identity = chain + "-" + collector
+        item = {
+            "chain": chain,
+            "identity": identity,
+            "config": config,
+            "data": data_root / identity,
+            "service": unit_root / (
+                "otb-collector-" + identity + ".service"
+            ),
+            "timer": unit_root / (
+                "otb-collector-" + identity + ".timer"
+            )
+        }
+
+        if not item["service"].is_file() or not item["timer"].is_file():
+            print("Incomplete managed installation:", identity)
+            continue
+
+        found.append(item)
+
+    print("\n===== MANAGED COLLECTORS =====")
+
+    for index, item in enumerate(found, 1):
+        print("[%d] %s" % (index, item["identity"]))
+
+    if not found:
+        print("No complete managed installations found.")
+        return None
+
+    choice = input("Select collector number: ").strip()
+
+    if not choice.isdigit() or not 1 <= int(choice) <= len(found):
+        raise SystemExit("Invalid selection")
+
+    item = found[int(choice) - 1]
+
+    validate_managed_collector(item)
+
+    settings = json.loads(item["config"].read_text())
+
+    print("\n===== VERIFIED MANAGED INSTALLATION =====")
+    print("Collector:", item["identity"])
+    print("Configuration:", item["config"])
+    print("Current version:",
+          settings.get("collector_app_version", "Not recorded"))
+    print("Existing credential: retained")
+    print("Central registration: unchanged")
+    print("Validation: PASSED")
+
+    return item
+
+
+def update_managed_collector():
+    """Upgrade a managed collector, preserving credentials."""
+    import copy
+    import hashlib
+    import shutil
+    import tempfile
+
+    item = select_managed_update()
+    if item is None:
+        return
+
+    config = item["config"]
+    settings = json.loads(config.read_text())
+    old_config = config.read_bytes()
+
+    # All managed collectors on this host share these scripts.
+    shared = Path("/usr/local/lib/otb-collector")
+    names = ("otb-collect.py", "otb-push.py", "otb-run.py")
+    originals = {}
+
+    for name in names:
+        path = shared / name
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError("Unsafe shared script: " + name)
+        originals[name] = path.read_bytes()
+
+    # Locate and validate all installed managed collectors
+    # before temporarily stopping their timers.
+    managed = []
+    root = Path("/etc/otb-collector")
+
+    for candidate in sorted(root.glob("*.json")):
+        if candidate.is_symlink():
+            raise RuntimeError("Unsafe collector configuration")
+
+        data = json.loads(candidate.read_text())
+        chain = data.get("chain")
+        collector = data.get("collector")
+
+        if not valid_chain_identifier(chain) or not isinstance(collector, str):
+            continue
+
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", collector):
+            raise RuntimeError("Invalid managed collector name")
+
+        identity = chain + "-" + collector
+        unit_root = Path("/etc/systemd/system")
+        service = unit_root / (
+            "otb-collector-" + identity + ".service"
+        )
+        timer = unit_root / (
+            "otb-collector-" + identity + ".timer"
+        )
+
+        # Legacy partial test configurations are not managed.
+        if not service.exists() and not timer.exists():
+            continue
+
+        entry = {
+            "chain": chain,
+            "identity": identity,
+            "config": candidate,
+            "data": Path("/var/lib/otb-collector") / identity,
+            "service": service,
+            "timer": timer
+        }
+
+        validate_managed_collector(entry)
+        managed.append(entry)
+
+    print("\n===== MANAGED UPDATE PLAN =====")
+    print("Selected:", item["identity"])
+    print("Previous version:",
+          settings.get("collector_app_version", "Not recorded"))
+    print("Target version:", VERSION)
+    print("Shared scripts:", ", ".join(names))
+    print("Managed collectors on host:", len(managed))
+    print("Credential: preserved")
+    print("Central registration: unchanged")
+    print("Geth: untouched")
+
+    answer = input(
+        "Perform managed collector upgrade? [yes/NO]: "
+    ).strip().lower()
+
+    if answer != "yes":
+        print("Update cancelled.")
+        return
+
+    backup_root = Path("/var/backups/otb-collector")
+    backup_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    backup = Path(tempfile.mkdtemp(
+        prefix="managed-update-", dir=str(backup_root)
+    ))
+
+    # Retain an on-disk recovery copy, even after success.
+    for name, content in originals.items():
+        (backup / name).write_bytes(content)
+    (backup / "config.json").write_bytes(old_config)
+
+    print("Rollback files:", backup)
+
+    def atomic_replace(path, content, mode):
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError("Unsafe replacement target: " + str(path))
+
+        fd, temp = tempfile.mkstemp(
+            prefix=".otb-update-", dir=str(path.parent)
+        )
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+
+            old_stat = path.stat()
+            os.chown(temp, old_stat.st_uid, old_stat.st_gid)
+            os.chmod(temp, mode)
+            os.replace(temp, path)
+        finally:
+            if os.path.exists(temp):
+                os.unlink(temp)
+
+    active_timers = []
+    update_started = False
+    success = False
+
+    try:
+        # Prevent managed collector cycles from running
+        # while their shared scripts are being replaced.
+        for entry in managed:
+            timer_name = entry["timer"].name
+            if subprocess.run(
+                ["systemctl", "is-active", "--quiet", timer_name]
+            ).returncode == 0:
+                active_timers.append(timer_name)
+
+        for timer_name in active_timers:
+            subprocess.run(
+                ["systemctl", "stop", timer_name], check=True
+            )
+
+        # Do not replace shared scripts while a collector
+        # service is still executing.
+        for entry in managed:
+            service_name = entry["service"].name
+            if subprocess.run(
+                ["systemctl", "is-active", "--quiet", service_name]
+            ).returncode == 0:
+                raise RuntimeError(
+                    "Collector service still running: " + service_name
+                )
+
+        update_started = True
+        result = upgrade_shared_components()
+
+        if result is not True:
+            print("Shared software update cancelled.")
+            return
+
+        # Mark the selected collector with the target version
+        # before its test run, then commit only on success.
+        updated = dict(settings)
+        updated["collector_app_version"] = VERSION.split("-", 1)[0].split("{", 1)[0]
+
+        encoded = (
+            json.dumps(updated, indent=2) + "\n"
+        ).encode()
+
+        atomic_replace(config, encoded, 0o644)
+
+        # Starting a oneshot service waits for the full
+        # collection and authenticated upload to finish.
+        subprocess.run(
+            ["systemctl", "start", item["service"].name],
+            check=True
+        )
+
+        # Verify the collector actually emitted this version.
+        observation = json.loads(
+            (item["data"] / "observation.json").read_text()
+        )
+        local = [
+            n for n in observation.get("nodes", [])
+            if n.get("collector") is True
+        ]
+
+        if (
+            len(local) != 1
+            or local[0].get("collector_app_version") != VERSION.split("-", 1)[0].split("{", 1)[0]
+        ):
+            raise RuntimeError(
+                "Updated collector version not verified"
+            )
+
+        success = True
+        print("\nMANAGED UPDATE SUCCESSFUL")
+        print("Collector:", item["identity"])
+        print("Applied version:", VERSION)
+        print("Original token retained.")
+        print("Rollback files:", backup)
+
+    except Exception:
+        if update_started:
+            print("Update failed; restoring original files.")
+
+            for name, content in originals.items():
+                target = shared / name
+                if target.is_file() and not target.is_symlink():
+                    atomic_replace(target, content, 0o755)
+
+            atomic_replace(config, old_config, 0o644)
+
+        raise
+
+    finally:
+        for timer_name in active_timers:
+            subprocess.run(
+                ["systemctl", "start", timer_name], check=True
+            )
+
+        if not success:
+            print("Managed update did not complete successfully.")
+
+
+def update_collector():
+    """Update a managed installation or migrate a legacy collector."""
+    print("\\n===== UPDATE TYPE =====")
+    print("[1] Update existing managed collector")
+    print("[2] Migrate a legacy collector")
+
+    choice = input("Select update type: ").strip()
+
+    if choice == "1":
+        update_managed_collector()
+        return
+
+    if choice != "2":
+        raise SystemExit("Invalid update type")
+
+    # Legacy migration continues below.
+    import pwd
+    import stat
+
+    if os.geteuid() != 0:
+        raise SystemExit("Update requires sudo")
+
+    print("\n===== OTB COLLECTOR UPDATE =====")
+    print("Legacy credential migration")
+    print("Original credential and legacy files will be preserved.")
+    print()
+
+    plan = installation_plan()
+
+    print("\n===== EXISTING CREDENTIAL =====")
+    source = Path(input(
+        "Absolute path to existing collector token: "
+    ).strip())
+
+    if not source.is_absolute() or source.is_symlink():
+        raise SystemExit("STOP: Invalid credential path")
+
+    account = pwd.getpwnam(plan["user"])
+
+    # Open without following a symbolic link.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+
+    fd = os.open(str(source), flags)
+
+    try:
+        info = os.fstat(fd)
+
+        if not stat.S_ISREG(info.st_mode):
+            raise SystemExit("STOP: Token is not a regular file")
+
+        if info.st_uid != account.pw_uid:
+            raise SystemExit("STOP: Token ownership mismatch")
+
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            raise SystemExit("STOP: Token permissions must be 0600")
+
+        with os.fdopen(fd, "r") as f:
+            fd = -1
+            token_value = f.read(4097).strip()
+
+        if len(token_value) < 32 or len(token_value) > 4096:
+            raise SystemExit("STOP: Invalid credential length")
+
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    installation_preflight(plan)
+
+    print("\n===== MIGRATION PREVIEW =====")
+    print("Blockchain:", plan["chain"])
+    print("Collector:", plan["collector"])
+    print("Geth service:", plan["service"])
+    print("Legacy credential:", source)
+    print("New credential:", Path(plan["data"]) / "token")
+    print("Legacy files: retained")
+    print("Central registration: unchanged")
+    print()
+    print("The first authenticated upload must validate this token.")
+
+    answer = input(
+        "Prepare migration using this credential? [yes/NO]: "
+    ).strip().lower()
+
+    if answer != "yes":
+        print("Migration cancelled; no changes made.")
+        return
+
+    prepare_shared_prerequisites()
+    installation_preflight(plan)
+    prepare_collector(plan)
+
+    destination = Path(plan["data"]) / "token"
+
+    fd = os.open(
+        str(destination),
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+        0o600
+    )
+
+    try:
+        os.fchown(fd, account.pw_uid, account.pw_gid)
+        os.fchmod(fd, 0o600)
+
+        with os.fdopen(fd, "w") as f:
+            fd = -1
+            f.write(token_value + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    print("\n===== MIGRATION PREPARED =====")
+    print("Existing credential preserved in new installation.")
+    print("Original credential unchanged.")
+    print("No new central registration performed.")
+    print()
+    print("Complete installation with:")
+    print("  sudo python3 otb-install.py --resume")
+    print("Select blockchain:", plan["chain"])
+    print("Select collector:", plan["collector"])
+    print()
+    print("Do not remove legacy files until upload verification passes.")
+
+
 def resume_collector():
     import pwd
     import stat
@@ -1035,11 +1740,11 @@ def resume_collector():
         raise SystemExit("Recovery requires sudo")
 
     print("\n===== RESUME COLLECTOR INSTALLATION =====")
-    chain = input("Blockchain (etho/etica): ").strip()
+    chain = input("Blockchain identifier: ").strip()
     collector = input("Collector identity: ").strip()
 
-    if chain not in NETWORKS:
-        raise SystemExit("Invalid blockchain")
+    if not valid_chain_identifier(chain):
+        raise SystemExit("Invalid blockchain identifier")
 
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", collector):
         raise SystemExit("Invalid collector identity")
@@ -1083,17 +1788,31 @@ def resume_collector():
         "user": account.pw_name,
         "ipc": settings["ipc"]
     }
+    registry = load_chain_registry()
+    expected = registry.get(chain)
+
+    if expected is None:
+        raise SystemExit("STOP: Blockchain is not currently approved")
+
     network, error = check_ipc(item)
 
-    if network != NETWORKS[chain]:
-        raise SystemExit("STOP: Geth IPC verification failed: " + str(error))
+    if (
+        error is not None
+        or network != expected["network_id"]
+        or item.get("actual_chain_id") != expected["chain_id"]
+    ):
+        raise SystemExit(
+            "STOP: Geth IPC identity verification failed: " + str(error)
+        )
 
     matches = [
         item for item in discover()
         if item["chain"] == chain
         and item["user"] == account.pw_name
         and item["ipc"] == settings["ipc"]
-        and item["actual_network"] == NETWORKS[chain]
+        and item["actual_network"] == expected["network_id"]
+        and item.get("actual_chain_id") == expected["chain_id"]
+        and item.get("error") is None
         and item["state"] == "active"
     ]
 
@@ -1186,7 +1905,7 @@ def list_collectors():
             chain = settings["chain"]
             collector = settings["collector"]
 
-            if chain not in NETWORKS:
+            if not isinstance(chain, str) or not re.fullmatch(r"[a-z0-9_-]+", chain):
                 print("Unknown chain:", config.name)
                 continue
 
@@ -1251,7 +1970,7 @@ def uninstall_preview():
             chain = settings["chain"]
             collector = settings["collector"]
 
-            if chain not in NETWORKS:
+            if not isinstance(chain, str) or not re.fullmatch(r"[a-z0-9_-]+", chain):
                 print("Skipped unknown blockchain:", config.name)
                 continue
 
@@ -1357,6 +2076,14 @@ def uninstall_preview():
 
 
 
+def valid_chain_identifier(chain):
+    """Validate a local blockchain identifier independently of the registry."""
+    return (
+        isinstance(chain, str)
+        and re.fullmatch(r"[a-z0-9_-]+", chain) is not None
+    )
+
+
 def validate_managed_collector(item):
     """Validate ownership before permitting collector removal."""
     import configparser
@@ -1381,7 +2108,7 @@ def validate_managed_collector(item):
     service = Path(item["service"])
     timer = Path(item["timer"])
 
-    if chain not in NETWORKS:
+    if not valid_chain_identifier(chain):
         raise RuntimeError("Unsupported blockchain")
 
     collector = identity[len(chain) + 1:]
@@ -1530,7 +2257,7 @@ def validate_installed_collectors():
             chain = settings["chain"]
             collector = settings["collector"]
 
-            if chain not in NETWORKS:
+            if not valid_chain_identifier(chain):
                 raise RuntimeError("Unsupported blockchain")
 
             if not re.fullmatch(r"[A-Za-z0-9_.-]+", collector):
@@ -1814,7 +2541,7 @@ def update_uninstall_transaction(marker, expected_phase, new_phase):
     collector = state.get("collector")
 
     if (
-        chain not in NETWORKS
+        not valid_chain_identifier(chain)
         or not isinstance(collector, str)
         or not re.fullmatch(r"[A-Za-z0-9_.-]+", collector)
         or collector in (".", "..")
@@ -1916,7 +2643,7 @@ def recover_local_uninstall(marker):
     txid = state.get("transaction_id")
 
     if (
-        chain not in NETWORKS
+        not valid_chain_identifier(chain)
         or not isinstance(collector, str)
         or not re.fullmatch(r"[A-Za-z0-9_.-]+", collector)
         or collector in (".", "..")
@@ -2143,7 +2870,7 @@ def finalize_uninstall_transaction(marker):
     txid = state.get("transaction_id")
 
     if (
-        chain not in NETWORKS
+        not valid_chain_identifier(chain)
         or not isinstance(collector, str)
         or not re.fullmatch(r"[A-Za-z0-9_.-]+", collector)
         or collector in (".", "..")
@@ -2200,7 +2927,7 @@ def execute_collector_uninstall(item):
     identity = item["identity"]
     chain = item["chain"]
 
-    if chain not in NETWORKS:
+    if not valid_chain_identifier(chain):
         raise RuntimeError("Unsupported blockchain")
 
     if not identity.startswith(chain + "-"):
@@ -2395,7 +3122,7 @@ def uninstall_collectors():
                 chain = settings["chain"]
                 collector = settings["collector"]
 
-                if chain not in NETWORKS:
+                if not valid_chain_identifier(chain):
                     raise RuntimeError("Unsupported chain")
 
                 if (
@@ -2442,7 +3169,7 @@ def uninstall_collectors():
             collector = state.get("collector")
 
             if (
-                chain not in NETWORKS
+                not valid_chain_identifier(chain)
                 or not isinstance(collector, str)
                 or not re.fullmatch(
                     r"[A-Za-z0-9_.-]+", collector
