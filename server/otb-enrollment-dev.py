@@ -201,6 +201,48 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if self.path == "/api/v1/chains":
+            try:
+                with LOCK.open("a+") as lock_file:
+                    fcntl.flock(lock_file, fcntl.LOCK_SH)
+                    config = read_json(CONFIG)
+
+                chains = {}
+
+                for identifier, entry in config["chains"].items():
+                    if not entry.get("enabled"):
+                        continue
+
+                    if entry.get("status") not in (None, "active"):
+                        continue
+
+                    chain_id = entry.get("chain_id")
+                    network_id = entry.get("network_id")
+
+                    if not (
+                        isinstance(chain_id, str)
+                        and chain_id.isdecimal()
+                        and isinstance(network_id, str)
+                        and network_id.isdecimal()
+                    ):
+                        raise ValueError("Invalid chain identity")
+
+                    chains[identifier] = {
+                        "name": entry["name"],
+                        "chain_id": chain_id,
+                        "network_id": network_id
+                    }
+
+                return self.reply(200, {
+                    "version": 1,
+                    "chains": chains
+                })
+
+            except Exception:
+                return self.reply(
+                    503, {"error": "Chain registry unavailable"}
+                )
+
         if self.path != "/health":
             return self.reply(
                 404, {"error": "Not found"}
