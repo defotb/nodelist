@@ -559,6 +559,30 @@ def create_chain(chain, name, network, chain_id, network_id):
         if chain in config["chains"]:
             raise ValueError("Blockchain already registered")
 
+        # Preserve identities reserved by revoked registrations.
+        # Compare names and identifiers without case sensitivity.
+        requested_name = name.casefold()
+        requested_id = chain.casefold()
+
+        for existing_id, existing in config["chains"].items():
+            if not isinstance(existing, dict):
+                raise ValueError("Invalid blockchain registration")
+
+            existing_name = existing.get("name")
+
+            if not isinstance(existing_name, str):
+                raise ValueError("Invalid registered blockchain name")
+
+            if (
+                requested_id == existing_id.casefold()
+                or requested_name == existing_name.casefold()
+                or requested_name == existing_id.casefold()
+                or requested_id == existing_name.casefold()
+            ):
+                raise ValueError(
+                    "Blockchain identity already registered"
+                )
+
         if (
             chain in tokens
             or chain in registry["collectors"]
@@ -764,9 +788,11 @@ def stage_chain_transition(config, chain, action):
         raise ValueError("Inconsistent blockchain status")
 
     transitions = {
-        "enable": ("inactive", "active"),
-        "suspend": ("active", "suspended"),
-        "resume": ("suspended", "active")
+        "enable": (("inactive",), "active"),
+        "suspend": (("active",), "suspended"),
+        "resume": (("suspended",), "active"),
+        "revoke": (("active", "suspended"), "revoked"),
+        "restore": (("revoked",), "inactive")
     }
 
     if action not in transitions:
@@ -774,7 +800,7 @@ def stage_chain_transition(config, chain, action):
 
     required, resulting = transitions[action]
 
-    if status != required:
+    if status not in required:
         raise ValueError(
             "Cannot " + action + " blockchain in " +
             status + " state"
@@ -1025,6 +1051,201 @@ def suspend_chain(chain, public_root=None, archive_root=None):
         return result
 
 
+
+def revoke_chain(chain, public_root=None, archive_root=None):
+    """Revoke a blockchain without deleting its registration or tokens.
+
+    Feed withdrawal shares the enrollment lock with publishers.
+    Repeated calls can complete interrupted withdrawal.
+    """
+
+    import re
+
+    if (
+        not isinstance(chain, str)
+        or not re.fullmatch(r"[a-z][a-z0-9_-]{1,31}", chain)
+    ):
+        raise ValueError("Invalid blockchain identifier")
+
+    if public_root is None:
+        public_root = Path("/var/www/nodelist.outsidethebox.top")
+
+    if archive_root is None:
+        archive_root = BASE / "suspended-feeds"
+
+    public_root = Path(public_root)
+    archive_root = Path(archive_root)
+
+    with LOCK.open("r") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+
+        recover_locked()
+
+        config = json.loads(enrollment.CONFIG.read_text())
+        tokens = json.loads((BASE / "tokens.json").read_text())
+        registry = otb_registry.load_registry(
+            BASE / "collector-status.json"
+        )
+
+        entry = config["chains"].get(chain)
+
+        if not isinstance(entry, dict):
+            raise ValueError("Blockchain not registered")
+
+        status = entry.get(
+            "status",
+            "active" if entry.get("enabled") else "inactive"
+        )
+
+        if status in ("active", "suspended"):
+            staged_config = json.loads(json.dumps(config))
+            result = stage_chain_transition(
+                staged_config, chain, "revoke"
+            )
+
+            commit_locked({
+                "tokens": tokens,
+                "registry": registry,
+                "config": staged_config
+            })
+
+        elif status == "revoked":
+            if entry.get("enabled") is not False:
+                raise ValueError("Inconsistent revoked blockchain")
+
+            result = {
+                "chain": chain,
+                "previous_status": "revoked",
+                "status": "revoked",
+                "enabled": False
+            }
+
+        else:
+            raise ValueError(
+                "Cannot revoke blockchain in " + status + " state"
+            )
+
+        result["feeds"] = withdraw_chain_feeds(
+            chain, public_root, archive_root
+        )
+
+        result["listings"] = withdraw_chain_listings(
+            chain, public_root
+        )
+
+        for category in ("feeds", "pending-feeds"):
+            directory = public_root / category
+
+            if (directory / chain).exists():
+                raise RuntimeError(
+                    "Revoked blockchain feed still published"
+                )
+
+            listing = json.loads(
+                (directory / "chains.json").read_text()
+            )
+
+            if chain in listing["chains"]:
+                raise RuntimeError(
+                    "Revoked blockchain still listed"
+                )
+
+        return result
+
+
+
+def restore_chain(chain, public_root=None, archive_root=None):
+    """Restore a revoked registration as inactive without changing tokens.
+
+    Complete publication withdrawal before restoring the registration.
+    The administrator must explicitly enable the restored blockchain.
+    """
+
+    import re
+
+    if (
+        not isinstance(chain, str)
+        or not re.fullmatch(r"[a-z][a-z0-9_-]{1,31}", chain)
+    ):
+        raise ValueError("Invalid blockchain identifier")
+
+    if public_root is None:
+        public_root = Path("/var/www/nodelist.outsidethebox.top")
+
+    if archive_root is None:
+        archive_root = BASE / "suspended-feeds"
+
+    public_root = Path(public_root)
+    archive_root = Path(archive_root)
+
+    with LOCK.open("r") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+
+        recover_locked()
+
+        config = json.loads(enrollment.CONFIG.read_text())
+        tokens = json.loads((BASE / "tokens.json").read_text())
+        registry = otb_registry.load_registry(
+            BASE / "collector-status.json"
+        )
+
+        entry = config["chains"].get(chain)
+
+        if not isinstance(entry, dict):
+            raise ValueError("Blockchain not registered")
+
+        if (
+            entry.get("status") != "revoked"
+            or entry.get("enabled") is not False
+        ):
+            raise ValueError(
+                "Only a disabled revoked blockchain can be restored"
+            )
+
+        # Finish any interrupted withdrawal while still revoked.
+        feeds = withdraw_chain_feeds(
+            chain, public_root, archive_root
+        )
+
+        listings = withdraw_chain_listings(
+            chain, public_root
+        )
+
+        for category in ("feeds", "pending-feeds"):
+            directory = public_root / category
+            feed = directory / chain
+
+            if feed.exists() or feed.is_symlink():
+                raise RuntimeError(
+                    "Blockchain feed remains published"
+                )
+
+            listing = json.loads(
+                (directory / "chains.json").read_text()
+            )
+
+            if chain in listing["chains"]:
+                raise RuntimeError(
+                    "Blockchain remains publicly listed"
+                )
+
+        staged_config = json.loads(json.dumps(config))
+        result = stage_chain_transition(
+            staged_config, chain, "restore"
+        )
+
+        commit_locked({
+            "tokens": tokens,
+            "registry": registry,
+            "config": staged_config
+        })
+
+        result["feeds"] = feeds
+        result["listings"] = listings
+
+        return result
+
+
 def withdraw_chain_listings(chain, public_root):
     """Remove one chain from public and pending blockchain listings.
 
@@ -1127,12 +1348,12 @@ def reconcile_suspended_chains_locked(
         if not isinstance(entry, dict):
             raise ValueError("Invalid blockchain entry")
 
-        if entry.get("status") != "suspended":
+        if entry.get("status") not in ("suspended", "revoked"):
             continue
 
         if entry.get("enabled") is not False:
             raise ValueError(
-                "Suspended blockchain remains enabled: " + chain
+                "Withdrawn blockchain remains enabled: " + chain
             )
 
         feeds = withdraw_chain_feeds(

@@ -498,24 +498,29 @@
     const descriptions = {
       enable: "Enable",
       suspend: "Suspend",
-      resume: "Resume"
+      resume: "Resume",
+      revoke: "Revoke"
     };
 
     if (!descriptions[action]) return;
 
     const name = chain.name || chain.id;
 
-    const warning = action === "suspend"
-      ? "This will disable collector submissions and withdraw " +
-        "the blockchain's public and pending feeds."
-      : action === "resume"
-        ? "This will reactivate the blockchain and allow " +
-          "publication and collector submissions to resume."
-        : "This will activate the registered blockchain.";
+    const warning = action === "revoke"
+      ? "This will remove the blockchain from the administrator " +
+        "list and public explorers. Its registration, collector " +
+        "credentials and feed archives will be preserved for restoration."
+      : action === "suspend"
+        ? "This will disable collector submissions and withdraw " +
+          "the blockchain's public and pending feeds."
+        : action === "resume"
+          ? "This will reactivate the blockchain and allow " +
+            "publication and collector submissions to resume."
+          : "This will activate the registered blockchain.";
 
     if (!window.confirm(
-      descriptions[action] + " " + name + "?\\n\\n" +
-      warning + "\\n\\nContinue?"
+      descriptions[action] + " " + name + "?\n\n" +
+      warning + "\n\nContinue?"
     )) return;
 
     blockchainActionBusy = true;
@@ -677,6 +682,19 @@
             });
 
             actions.appendChild(button);
+          }
+
+          if (["active", "suspended"].includes(chain.status)) {
+            const revokeButton = document.createElement("button");
+            revokeButton.type = "button";
+            revokeButton.className = "secondary";
+            revokeButton.textContent = "Revoke";
+
+            revokeButton.addEventListener("click", () => {
+              void manageBlockchain(chain, "revoke");
+            });
+
+            actions.appendChild(revokeButton);
           }
         } else {
           actions.textContent = "Verification required";
@@ -938,6 +956,146 @@
     const message = document.createElement("p");
     message.setAttribute("role", "status");
 
+    const suggestions = document.createElement("div");
+    suggestions.style.display = "grid";
+    suggestions.style.gap = "6px";
+
+    let archivedMatch = null;
+    let lookupSequence = 0;
+    let lookupPending = false;
+    let lookupCompletedName = null;
+
+    if (!editing) {
+      inputs.name.addEventListener("input", () => {
+        lookupSequence++;
+        if (archivedMatch !== null) {
+          for (const key of [
+            "chain", "chain_id", "network_id", "network"
+          ]) {
+            inputs[key].value = "";
+          }
+        }
+
+        archivedMatch = null;
+        lookupCompletedName = null;
+        suggestions.replaceChildren();
+        submit.textContent = "Add Blockchain";
+        message.textContent = "";
+
+        for (const key of [
+          "chain", "chain_id", "network_id", "network"
+        ]) {
+          inputs[key].readOnly = false;
+        }
+      });
+
+      inputs.name.addEventListener("blur", async () => {
+        const name = inputs.name.value.trim();
+        const sequence = ++lookupSequence;
+
+        if (name.length < 2) return;
+
+        lookupPending = true;
+        submit.disabled = true;
+        message.textContent = "Checking archived registrations...";
+
+        try {
+          const response = await fetch(
+            "/admin/api/chains/archived?q=" +
+              encodeURIComponent(name),
+            {
+              credentials: "same-origin",
+              cache: "no-store"
+            }
+          );
+
+          if (!response.ok) {
+            throw new Error("Archived blockchain lookup unavailable.");
+          }
+
+          const data = await response.json();
+
+          if (sequence !== lookupSequence || !dialogOpen) return;
+
+          if (!Array.isArray(data.matches)) {
+            throw new Error("Invalid archived lookup response.");
+          }
+
+          suggestions.replaceChildren();
+
+          function selectArchived(match) {
+            archivedMatch = match;
+            inputs.name.value = match.name;
+            lookupCompletedName = match.name.toLowerCase();
+
+            for (const [key, value] of Object.entries({
+              chain: match.id,
+              chain_id: match.chain_id,
+              network_id: match.network_id,
+              network: match.network
+            })) {
+              inputs[key].value = String(value ?? "");
+              inputs[key].readOnly = true;
+            }
+
+            suggestions.replaceChildren();
+            submit.textContent = "Restore Blockchain";
+            message.textContent =
+              "Archived registration selected: " + match.name +
+              ". Its original configuration can be restored.";
+          }
+
+          if (data.matches.length === 1) {
+            selectArchived(data.matches[0]);
+
+          } else if (data.matches.length > 1) {
+            lookupCompletedName = null;
+            message.textContent =
+              "Multiple archived registrations matched. Review required.";
+
+          } else if (
+            Array.isArray(data.suggestions) &&
+            data.suggestions.length > 0
+          ) {
+            lookupCompletedName = null;
+            message.textContent =
+              "Possible archived registration found. Select a match " +
+              "or change the name.";
+
+            for (const match of data.suggestions) {
+              const button = document.createElement("button");
+              button.type = "button";
+              button.className = "secondary";
+              button.textContent =
+                "Restore " + match.name + " (" + match.id + ")";
+
+              button.addEventListener("click", () => {
+                selectArchived(match);
+              });
+
+              suggestions.appendChild(button);
+            }
+
+          } else {
+            lookupCompletedName = name.toLowerCase();
+            message.textContent =
+              "No archived registration found.";
+          }
+
+        } catch (error) {
+          if (sequence === lookupSequence) {
+            lookupCompletedName = null;
+            message.textContent = error.message;
+          }
+        } finally {
+          if (sequence === lookupSequence) {
+            lookupPending = false;
+            submit.disabled = false;
+          }
+        }
+      });
+    }
+
     const actions = document.createElement("div");
     actions.className = "settings-dialog-actions";
 
@@ -953,7 +1111,7 @@
       : "Add Blockchain";
 
     actions.append(cancel, submit);
-    form.append(message, actions);
+    form.append(message, suggestions, actions);
     dialog.append(heading, form);
     document.body.appendChild(dialog);
 
@@ -974,6 +1132,16 @@
     form.addEventListener("submit", async event => {
       event.preventDefault();
 
+      if (!editing && (
+        lookupPending ||
+        lookupCompletedName !==
+          inputs.name.value.trim().toLowerCase()
+      )) {
+        message.textContent =
+          "Complete the archived blockchain lookup before submitting.";
+        return;
+      }
+
       const data = Object.fromEntries(
         Object.entries(inputs).map(
           ([key, input]) => [key, input.value.trim()]
@@ -985,6 +1153,14 @@
         "?\n\nThe blockchain remains " +
         (existing.status || "in its current state") + "."
       )) return;
+
+      const restoring = !editing && archivedMatch !== null;
+
+      if (restoring && data.chain !== archivedMatch.id) {
+        message.textContent =
+          "Archived blockchain identifier changed. Reopen the form.";
+        return;
+      }
 
       const editData = {
         name: data.name,
@@ -999,7 +1175,9 @@
       cancel.disabled = true;
       message.textContent = editing
         ? "Saving blockchain configuration..."
-        : "Registering blockchain...";
+        : restoring
+          ? "Restoring archived blockchain..."
+          : "Registering blockchain...";
 
       try {
         const sessionResponse = await fetch(
@@ -1020,10 +1198,13 @@
         const url = editing
           ? "/admin/api/chains/" +
             encodeURIComponent(existing.id) + "/config"
-          : "/admin/api/chains";
+          : restoring
+            ? "/admin/api/chains/" +
+              encodeURIComponent(archivedMatch.id) + "/restore"
+            : "/admin/api/chains";
 
-        // From this point a failed connection may conceal a commit.
-        editRequestStarted = editing;
+        // A failed connection may conceal a committed operation.
+        editRequestStarted = editing || restoring;
 
         const response = await fetch(url, {
           method: editing ? "PUT" : "POST",
@@ -1033,26 +1214,29 @@
             "Content-Type": "application/json",
             "X-CSRF-Token": session.csrf_token
           },
-          body: JSON.stringify(editing ? editData : data)
+          body: JSON.stringify(
+            editing ? editData : restoring ? {} : data
+          )
         });
 
         const result = await response.json();
 
         if (!response.ok) {
-          if (editing &&
+          if ((editing || restoring) &&
               result.verification_required !== true &&
               response.status >= 400 &&
               response.status < 500) {
             editResponseVerified = true;
           }
 
-          if (editing && result.verification_required === true) {
+          if ((editing || restoring) &&
+              result.verification_required === true) {
             blockchainVerificationRequired = true;
           }
 
           throw new Error(
-            editing
-              ? (result.error || "Blockchain edit failed.")
+            editing || restoring
+              ? (result.error || "Blockchain operation failed.")
               : "Chain registration returned HTTP " +
                 response.status +
                 ". Verify the registry before retrying."
@@ -1063,8 +1247,11 @@
           editing
             ? !["updated", "unchanged"].includes(result.status) ||
               result.blockchain?.chain !== existing.id
-            : result.status !== "created" ||
-              result.blockchain?.chain !== data.chain
+            : restoring
+              ? result.status !== "inactive" ||
+                result.blockchain?.chain !== archivedMatch.id
+              : result.status !== "created" ||
+                result.blockchain?.chain !== data.chain
         ) {
           throw new Error(
             "Blockchain response uncertain. Verify before retrying."
@@ -1093,24 +1280,27 @@
           }
 
           if (serverLoaded && chains.includes(data.chain)) {
-            status.textContent =
-              "Blockchain " + data.chain +
-              " registered successfully.";
+            status.textContent = restoring
+              ? "Blockchain " + data.chain +
+                " restored as Inactive. Enable it when ready."
+              : "Blockchain " + data.chain +
+                " registered successfully.";
           }
         }
 
       } catch (error) {
-        if (editing && editRequestStarted &&
+        if ((editing || restoring) && editRequestStarted &&
             !editResponseVerified) {
           blockchainVerificationRequired = true;
         }
 
-        message.textContent = blockchainVerificationRequired && editing
-          ? error.message +
-            " Verify the registry before another edit."
-          : error.message;
+        message.textContent =
+          blockchainVerificationRequired && (editing || restoring)
+            ? error.message +
+              " Verify the registry before another operation."
+            : error.message;
 
-        submit.disabled = editing && blockchainVerificationRequired;
+        submit.disabled = blockchainVerificationRequired;
         cancel.disabled = false;
       }
     });

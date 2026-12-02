@@ -182,6 +182,13 @@ def create_app(account_path, origin=ORIGIN, registration_dir=None, engine_root=N
 
     app.extensions["otb_admin_ledger_root"] = ledger_root
     app.extensions["otb_admin_engine"] = admin_engine
+
+    chain_config_path = (
+        admin_engine.enrollment.CONFIG
+        if admin_engine is not None
+        else settings_store.CHAIN_CONFIG
+    )
+
     sessions = SessionStore()
     limiter = LoginLimiter()
 
@@ -249,7 +256,7 @@ def create_app(account_path, origin=ORIGIN, registration_dir=None, engine_root=N
         failure = None
         blockchain_action = action in (
             "chain_enable", "chain_suspend", "chain_resume",
-            "edit_chain"
+            "chain_revoke", "chain_restore", "edit_chain"
         )
 
         try:
@@ -830,7 +837,7 @@ def create_app(account_path, origin=ORIGIN, registration_dir=None, engine_root=N
 
         try:
             config = json.loads(
-                settings_store.CHAIN_CONFIG.read_text()
+                chain_config_path.read_text()
             )
             chains = config["chains"]
 
@@ -848,16 +855,83 @@ def create_app(account_path, origin=ORIGIN, registration_dir=None, engine_root=N
                     "enabled": entry.get("enabled", False)
                 }
                 for chain_id, entry in chains.items()
+                if entry.get("status") != "revoked"
             ]
-
-            if not result:
-                raise ValueError("Empty blockchain registry")
 
         except (OSError, ValueError, TypeError, KeyError):
             app.logger.error("Blockchain listing unavailable")
             return error(503, "Blockchain listing unavailable")
 
         return jsonify({"chains": result})
+
+    @app.get("/admin/api/chains/archived")
+    def lookup_archived_chains_http():
+        """Find revoked blockchain registrations by name or identifier."""
+
+        token, username = current_session()
+
+        if username is None:
+            return error(401, "Authentication required")
+
+        query = request.args.get("q", "", type=str).strip()
+
+        if not 2 <= len(query) <= 80:
+            return jsonify({"matches": []})
+
+        try:
+            config = json.loads(
+                chain_config_path.read_text()
+            )
+
+            from difflib import SequenceMatcher
+
+            matches = []
+            suggestions = []
+            normalized = query.casefold()
+
+            for chain_id, entry in config["chains"].items():
+                if entry.get("status") != "revoked":
+                    continue
+
+                name = entry.get("name", "")
+                candidate = {
+                    "id": chain_id,
+                    "name": name,
+                    "chain_id": entry.get("chain_id"),
+                    "network_id": entry.get("network_id"),
+                    "network": entry.get("network"),
+                    "status": "revoked"
+                }
+
+                identifiers = (
+                    chain_id.casefold(),
+                    name.casefold()
+                )
+
+                if normalized in identifiers:
+                    matches.append(candidate)
+                    continue
+
+                similarity = max(
+                    SequenceMatcher(None, normalized, value).ratio()
+                    for value in identifiers
+                )
+
+                if similarity >= 0.75:
+                    suggestions.append((similarity, candidate))
+
+            suggestions.sort(key=lambda item: item[0], reverse=True)
+
+            return jsonify({
+                "matches": matches,
+                "suggestions": [
+                    candidate for _, candidate in suggestions[:5]
+                ]
+            })
+
+        except (OSError, ValueError, TypeError, KeyError):
+            app.logger.error("Archived blockchain lookup unavailable")
+            return error(503, "Archived blockchain lookup unavailable")
 
     @app.post("/admin/api/chains")
     def create_chain_http():
@@ -947,7 +1021,9 @@ def create_app(account_path, origin=ORIGIN, registration_dir=None, engine_root=N
         if admin_engine is None or audit_path is None:
             return error(503, "Administrator actions unavailable")
 
-        if action not in ("enable", "suspend", "resume"):
+        if action not in (
+            "enable", "suspend", "resume", "revoke", "restore"
+        ):
             return error(400, "Unsupported blockchain action")
 
         if not re.fullmatch(r"[a-z][a-z0-9_-]{1,31}", chain):
@@ -965,6 +1041,10 @@ def create_app(account_path, origin=ORIGIN, registration_dir=None, engine_root=N
 
         if action == "suspend":
             operation = lambda: admin_engine.suspend_chain(chain)
+        elif action == "revoke":
+            operation = lambda: admin_engine.revoke_chain(chain)
+        elif action == "restore":
+            operation = lambda: admin_engine.restore_chain(chain)
         else:
             operation = lambda: admin_engine.activate_chain(
                 chain, action

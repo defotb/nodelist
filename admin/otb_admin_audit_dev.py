@@ -23,6 +23,8 @@ ACTIONS = {
     "chain_enable",
     "chain_suspend",
     "chain_resume",
+    "chain_revoke",
+    "chain_restore",
     "edit_chain",
     "settings_update"
 }
