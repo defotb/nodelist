@@ -684,7 +684,7 @@
             actions.appendChild(button);
           }
 
-          if (["active", "suspended"].includes(chain.status)) {
+          if (["active", "inactive", "suspended"].includes(chain.status)) {
             const revokeButton = document.createElement("button");
             revokeButton.type = "button";
             revokeButton.className = "secondary";
