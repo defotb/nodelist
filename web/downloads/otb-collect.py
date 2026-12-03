@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# OTB Universal Collector v1.0.0{etho,etica}
+# OTB Universal Collector v3.0.0-universal
 
 import argparse
 import datetime
@@ -8,16 +8,58 @@ import os
 import re
 import socket
 import tempfile
+import urllib.request
 from pathlib import Path
 
-VERSION = "v1.0.0{etho,etica}"
+VERSION = "v3.0.0-universal"
 
-NETWORKS = {
-    "etica": ("ETICA", "61803"),
-    "etho": ("ETHO", "1313114"),
-}
+REGISTRY_URL = "https://nodelist.outsidethebox.top/api/v1/chains"
 
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+
+def chain_config(chain):
+    if not re.fullmatch(r"[a-z0-9_-]+", chain):
+        raise RuntimeError("Invalid blockchain identifier")
+
+    with urllib.request.urlopen(REGISTRY_URL, timeout=15) as response:
+        raw = response.read(65537)
+
+    if len(raw) > 65536:
+        raise RuntimeError("Chain registry too large")
+
+    registry = json.loads(raw)
+
+    if registry.get("version") != 1:
+        raise RuntimeError("Unsupported chain registry version")
+
+    chains = registry.get("chains")
+
+    if not isinstance(chains, dict):
+        raise RuntimeError("Invalid chain registry")
+
+    entry = chains.get(chain)
+
+    if not isinstance(entry, dict):
+        raise RuntimeError("Blockchain not active in OTB registry")
+
+    for field in ("chain_id", "network_id"):
+        value = entry.get(field)
+        if not isinstance(value, str) or not value.isdecimal():
+            raise RuntimeError("Invalid registry " + field)
+
+    network = entry.get("network")
+
+    if (
+        not isinstance(network, str)
+        or not network
+        or not network.isascii()
+        or not network.isalnum()
+    ):
+        raise RuntimeError("Invalid observation network label")
+
+    return entry
 
 
 def rpc(ipc, method, params=None):
@@ -66,28 +108,61 @@ def main():
     )
 
     parser.add_argument(
-        "--chain", required=True,
-        choices=sorted(NETWORKS)
+        "--chain", required=True
     )
+    parser.add_argument("--network")
+    parser.add_argument("--chain-id")
+    parser.add_argument("--network-id")
     parser.add_argument("--collector", required=True)
     parser.add_argument("--ipc", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--advertise-ip")
+    parser.add_argument("--collector-app-version")
 
     args = parser.parse_args()
 
     if not SAFE_NAME.fullmatch(args.collector):
         parser.error("Invalid collector name")
 
-    network_name, expected_id = NETWORKS[args.chain]
+    supplied = (
+        args.network, args.chain_id, args.network_id
+    )
+    if any(value is not None for value in supplied):
+        if not all(value is not None for value in supplied):
+            parser.error("Incomplete blockchain identity")
+        if (
+            not args.network.isascii()
+            or not args.network.isalnum()
+            or not args.chain_id.isdecimal()
+            or not args.network_id.isdecimal()
+        ):
+            parser.error("Invalid blockchain identity")
+        entry = {
+            "network": args.network,
+            "chain_id": args.chain_id,
+            "network_id": args.network_id
+        }
+    else:
+        entry = chain_config(args.chain)
+
+    network_name = entry["network"]
 
     actual_id = str(rpc(args.ipc, "net_version"))
+    chain_id_value = rpc(args.ipc, "eth_chainId")
 
-    if actual_id != expected_id:
-        raise RuntimeError(
-            "Wrong blockchain network: expected %s, got %s"
-            % (expected_id, actual_id)
-        )
+    if (
+        not isinstance(chain_id_value, str)
+        or not re.fullmatch(r"0[xX][0-9a-fA-F]+", chain_id_value)
+    ):
+        raise RuntimeError("Invalid Geth Chain ID response")
+
+    actual_chain_id = str(int(chain_id_value, 16))
+
+    if (
+        actual_id != entry["network_id"]
+        or actual_chain_id != entry["chain_id"]
+    ):
+        raise RuntimeError("Geth blockchain identity mismatch")
 
     node = rpc(args.ipc, "admin_nodeInfo")
     peers = rpc(args.ipc, "admin_peers")
@@ -135,6 +210,16 @@ def main():
         ),
         "chain_verified": False
     }
+
+    if args.collector_app_version:
+        if not re.fullmatch(
+            r"v[0-9]+\.[0-9]+\.[0-9]+(?:-beta)?",
+            args.collector_app_version
+        ):
+            raise RuntimeError("Invalid Collector App version")
+        local_node["collector_app_version"] = (
+            args.collector_app_version
+        )
 
     nodes = [local_node]
     head_cache = {}

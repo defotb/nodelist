@@ -62,8 +62,21 @@ def load_chain_registry():
                     "Invalid chain/network IDs for " + identifier
                 )
 
+            network = entry.get("network")
+
+            if (
+                not isinstance(network, str)
+                or not network
+                or not network.isascii()
+                or not network.isalnum()
+            ):
+                raise ValueError(
+                    "Invalid observation network for " + identifier
+                )
+
             chains[identifier] = {
                 "name": entry.get("name", identifier),
+                "network": network,
                 "chain_id": chain_id,
                 "network_id": network_id,
             }
@@ -419,6 +432,7 @@ def installation_plan():
         "ipc": item["ipc"],
         "chain_id": item["actual_chain_id"],
         "network_id": item["actual_network"],
+        "network": registry[item["chain"]]["network"],
         "identity": identity,
         "config": str(config),
         "data": str(data),
@@ -729,18 +743,21 @@ def upgrade_shared_components():
             "bd7892f4e7c9a730553c091758f4c8080792486b9307c28ccab15f9a3336dd1e",
             "bf6ac6e6fb387688c25bb436ae8fe9d3d527317f29f09cfa19e2503e05c80b58",
             "3dd5001c59bcc459b97932c6932df17a9ff0c802a345822ef8c3c5b617381b70",
+            "837f93d3376b0398958788ec85289daa92e914f571d669301a18884b5a990d24",
         ),
         "otb-push.py": (
             "91ed5ca9128feed9639beb29531fb32338f7728081f33d32bf19372ecc76ed4b",
             "c03e1a31d84d5c3433164266aa45e3a2139ff7943184a6e12557090493b98775",
             "6fe55573d44b04b1bfc82d13e61babede2c9def116f0b58332593aed6c8aacfd",
             "3206b398c851fb6598ab819f0c9858c4027253845df5b9e718fe3d8586e07b97",
+            "52496ec0b4e8b0a36f96b3ec7dfa0af8df50c09385396aee70b004ead0d98083",
         ),
         "otb-run.py": (
             "f682561f49cafafe248acf300706a52a09c4b50bda25fd501bf82597a742f77e",
             "0563c5d35148870adef2b102283c8e318d5e7d636610adb662c2ae87f38268d7",
             "d4f343859efcf11fb0ec26b1e63c4a284e0917842d83daab4c9795eb9fbd9959",
             "36527ca9c0da7c9cf819f9b8b2ab4397cc4e3475b2e74f3efe8bd03d7f3833ca",
+            "e44ee507cad7a064e4cf7824cf439dc7b62f3169fec9ff6ea9548abbafd95f17",
         ),
     }
 
@@ -847,11 +864,11 @@ def prepare_shared_prerequisites():
 
     checksums = {
         "otb-collect.py":
-            "3dd5001c59bcc459b97932c6932df17a9ff0c802a345822ef8c3c5b617381b70",
+            "837f93d3376b0398958788ec85289daa92e914f571d669301a18884b5a990d24",
         "otb-push.py":
-            "3206b398c851fb6598ab819f0c9858c4027253845df5b9e718fe3d8586e07b97",
+            "52496ec0b4e8b0a36f96b3ec7dfa0af8df50c09385396aee70b004ead0d98083",
         "otb-run.py":
-            "36527ca9c0da7c9cf819f9b8b2ab4397cc4e3475b2e74f3efe8bd03d7f3833ca",
+            "e44ee507cad7a064e4cf7824cf439dc7b62f3169fec9ff6ea9548abbafd95f17",
     }
 
     if os.geteuid() != 0:
@@ -989,6 +1006,9 @@ def prepare_collector(plan):
     settings = {
         "chain": plan["chain"],
         "collector": plan["collector"],
+        "network": plan["network"],
+        "chain_id": plan["chain_id"],
+        "network_id": plan["network_id"],
         "ipc": plan["ipc"],
         "output": str(output),
         "token_file": str(token),
@@ -1078,8 +1098,15 @@ def enroll_collector(plan):
 
     observation = json.loads(observation_path.read_text())
 
+    registry = load_chain_registry()
+    expected = registry.get(plan["chain"])
+
+    if not expected or not isinstance(expected.get("network"), str):
+        raise RuntimeError("Approved network label unavailable")
+
     if (
-        observation.get("network", "").lower() != plan["chain"]
+        not isinstance(observation.get("network"), str)
+        or observation["network"].lower() != expected["network"].lower()
         or observation.get("collector") != plan["collector"]
     ):
         raise RuntimeError("Local observation identity mismatch")
@@ -1254,6 +1281,31 @@ def install_collector():
     if answer != "yes":
         print("Installation cancelled.")
         return
+
+    # Upgrade recognized shared software before collector preparation.
+    # Existing component checksums are verified before replacement.
+    shared = Path("/usr/local/lib/otb-collector")
+    components = (
+        "otb-collect.py",
+        "otb-push.py",
+        "otb-run.py"
+    )
+
+    existing = [
+        name for name in components
+        if (shared / name).exists()
+        or (shared / name).is_symlink()
+    ]
+
+    if existing and len(existing) != len(components):
+        raise RuntimeError(
+            "Incomplete shared collector installation; "
+            "manual recovery required before installation"
+        )
+
+    if len(existing) == len(components):
+        if not upgrade_shared_components():
+            return
 
     # Prepare missing dependencies only after confirmation.
     # No central registration has been created yet.
@@ -1784,11 +1836,10 @@ def resume_collector():
     data = Path("/var/lib/otb-collector") / identity
     token = data / "token"
 
-    if not config.is_file() or not token.is_file():
-        raise SystemExit(
-            "STOP: Existing configuration or token missing. "
-            "Do not request another registration token."
-        )
+    if not config.is_file() or not data.is_dir():
+        raise SystemExit("STOP: Prepared installation missing")
+
+    token_exists = token.is_file()
 
     if config.is_symlink() or data.is_symlink() or token.is_symlink():
         raise SystemExit("STOP: Unexpected symbolic link")
@@ -1803,13 +1854,16 @@ def resume_collector():
 
     account = pwd.getpwuid(data.stat().st_uid)
 
-    if (token.stat().st_uid != account.pw_uid
-            or stat.S_IMODE(token.stat().st_mode) != 0o600
-            or stat.S_IMODE(data.stat().st_mode) != 0o700):
-        raise SystemExit("STOP: Credential permissions mismatch")
+    if stat.S_IMODE(data.stat().st_mode) != 0o700:
+        raise SystemExit("STOP: Collector directory permissions mismatch")
 
-    if len(token.read_text().strip()) < 32:
-        raise SystemExit("STOP: Credential is invalid")
+    if token_exists:
+        if (token.stat().st_uid != account.pw_uid
+                or stat.S_IMODE(token.stat().st_mode) != 0o600):
+            raise SystemExit("STOP: Credential permissions mismatch")
+
+        if len(token.read_text().strip()) < 32:
+            raise SystemExit("STOP: Credential is invalid")
 
     item = {
         "user": account.pw_name,
@@ -1871,6 +1925,68 @@ def resume_collector():
                 or "User=" + account.pw_name + "\n" not in content
                 or "Unit=" + unit.name not in timer.read_text()):
             raise SystemExit("STOP: Existing systemd units differ")
+    if not token_exists:
+        if unit.exists() or timer.exists():
+            raise SystemExit(
+                "STOP: Units exist without enrollment token"
+            )
+
+        if (
+            settings.get("network", "").lower()
+                != expected["network"].lower()
+            or str(settings.get("chain_id")) != expected["chain_id"]
+            or str(settings.get("network_id")) != expected["network_id"]
+        ):
+            raise SystemExit("STOP: Prepared chain identity mismatch")
+
+        observation_path = data / "observation.json"
+
+        if (observation_path.is_symlink()
+                or not observation_path.is_file()):
+            raise SystemExit("STOP: Prepared observation missing")
+
+        observation = json.loads(observation_path.read_text())
+
+        if (
+            observation.get("network", "").lower()
+                != expected["network"].lower()
+            or observation.get("collector") != collector
+            or not isinstance(observation.get("nodes"), list)
+            or not observation["nodes"]
+            or not isinstance(observation["nodes"][0], dict)
+            or observation["nodes"][0].get("collector") is not True
+        ):
+            raise SystemExit("STOP: Prepared observation mismatch")
+
+        plan = {
+            "chain": chain,
+            "collector": collector,
+            "user": account.pw_name,
+            "data": str(data),
+            "config": str(config),
+            "unit": str(unit),
+            "timer": str(timer),
+            "service": geth_service
+        }
+
+        print("\nPrepared collector verified.")
+        print("No local enrollment token exists.")
+        print("Blockchain:", chain)
+        print("Collector:", collector)
+        print("Geth service:", geth_service)
+        print("This will request a NEW central registration.")
+
+        answer = input(
+            "Confirm no previous registration was issued "
+            "and enroll? [yes/NO]: "
+        ).strip().lower()
+
+        if answer != "yes":
+            print("Recovery cancelled; files preserved.")
+            return
+
+        enroll_collector(plan)
+
     # Existing token, Geth service and any installed
     # systemd units have now been verified.
     # Restore shared prerequisites before changing systemd.
